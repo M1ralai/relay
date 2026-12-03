@@ -60,6 +60,9 @@ int server_listen(int server_fd, uint16_t port) {
                 if(ns == 0) {
                     printf("connection closing request came from client");
                     close(fds[i].fd);
+                    fds[i] = fds[count];
+                    count--;
+                    i--;
                 } else {
                     printf("message came woth polling %s", buffer);
                 }

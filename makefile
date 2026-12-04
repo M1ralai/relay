@@ -1,5 +1,12 @@
 CC := clang
-CCFLAGS := -Iinclude -MMD -MP -Werror -Wextra -Wall -Wpedantic -Wconversion -std=c99 
+
+SANFLAGS := -fsanitize=address,undefined
+
+CCFLAGS := -Iinclude -MMD -MP -Werror -Wextra -Wall \
+           -Wpedantic -Wconversion -std=c99 -g -O0 \
+           $(SANFLAGS) -fno-omit-frame-pointer
+
+LDFLAGS := $(SANFLAGS)
 
 SRCDIR := src
 BINDIR := bin
@@ -8,14 +15,15 @@ LIBDIR := lib
 SRC := $(wildcard $(SRCDIR)/*.c)
 OBJ := $(patsubst $(SRCDIR)/%.c,$(LIBDIR)/%.o,$(SRC))
 
+$(BINDIR)/mredis: $(OBJ)
+	mkdir -p $(BINDIR)
+	$(CC) $(LDFLAGS) $^ -o $@
+
 $(LIBDIR)/%.o: $(SRCDIR)/%.c
 	mkdir -p $(LIBDIR)
 	$(CC) $(CCFLAGS) -c $< -o $@
 
-$(BINDIR)/mredis: $(OBJ)
-	mkdir -p $(BINDIR)
-	$(CC) $^ -o $@
-
+.PHONY: clean
 clean:
 	rm -rf $(LIBDIR)/* $(BINDIR)/*
 

@@ -15,7 +15,7 @@ LIBDIR := lib
 SRC := $(wildcard $(SRCDIR)/*.c)
 OBJ := $(patsubst $(SRCDIR)/%.c,$(LIBDIR)/%.o,$(SRC))
 
-$(BINDIR)/mredis: $(OBJ)
+$(BINDIR)/relay: $(OBJ)
 	mkdir -p $(BINDIR)
 	$(CC) $(LDFLAGS) $^ -o $@
 

@@ -5,6 +5,7 @@
 #include <poll.h>
 
 #define POLL_SIZE 1024
+#define WORKER_POLL_SIZE 512
 
 typedef uint32_t topic_id;
 
@@ -21,6 +22,9 @@ typedef struct {
 
 typedef struct {
     int server_fd;
+    int use_workers;
+    int master_fd; // -1 unless this Server belongs to a worker thread
+    int error;
 
     Client clients[POLL_SIZE];
     struct pollfd fds[POLL_SIZE];

@@ -4,9 +4,9 @@ SANFLAGS := -fsanitize=address,undefined
 
 CCFLAGS := -Iinclude -MMD -MP -Werror -Wextra -Wall \
            -Wpedantic -Wconversion -std=c99 -g -O0 \
-           $(SANFLAGS) -fno-omit-frame-pointer
+           $(SANFLAGS) -fno-omit-frame-pointer -pthread
 
-LDFLAGS := $(SANFLAGS)
+LDFLAGS := $(SANFLAGS) -pthread
 
 SRCDIR := src
 BINDIR := bin

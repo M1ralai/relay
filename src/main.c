@@ -1,11 +1,22 @@
 #include "network.h"
 #include <unistd.h>
+#include <stdio.h>
+#include <string.h>
 
-int main(void) {
+int main(int argc, char **argv) {
     Server srv = make_server();
 
     if (srv.server_fd < 0)
         return 1;
+
+    if (argc == 2 && !strcmp(argv[1], "--workers")) {
+        srv.use_workers = 1;
+    } else if (argc != 1 &&
+               !(argc == 2 && !strcmp(argv[1], "--no-workers"))) {
+        fprintf(stderr, "usage: %s [--workers | --no-workers]\n", argv[0]);
+        close(srv.server_fd);
+        return 1;
+    }
 
     int err = server_las(&srv, 8080);
 

@@ -1,0 +1,52 @@
+[
+  {
+    "file": "src/main.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-Iinclude",
+      "-MMD",
+      "-MP",
+      "-Werror",
+      "-Wextra",
+      "-Wall",
+      "-Wpedantic",
+      "-Wconversion",
+      "-std=c99",
+      "-g",
+      "-O0",
+      "-fsanitize=address,undefined",
+      "-fno-omit-frame-pointer",
+      "-c",
+      "src/main.c",
+      "-o",
+      "lib/main.o"
+    ],
+    "directory": "/Users/atahandemirer/Developer/mini-redis",
+    "output": "lib/main.o"
+  },
+  {
+    "file": "src/network.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-Iinclude",
+      "-MMD",
+      "-MP",
+      "-Werror",
+      "-Wextra",
+      "-Wall",
+      "-Wpedantic",
+      "-Wconversion",
+      "-std=c99",
+      "-g",
+      "-O0",
+      "-fsanitize=address,undefined",
+      "-fno-omit-frame-pointer",
+      "-c",
+      "src/network.c",
+      "-o",
+      "lib/network.o"
+    ],
+    "directory": "/Users/atahandemirer/Developer/mini-redis",
+    "output": "lib/network.o"
+  }
+]

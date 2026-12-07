@@ -5,9 +5,9 @@
 #include <poll.h>
 
 #define POLL_SIZE 1024
-#define WORKER_POLL_SIZE 512
 
 typedef uint32_t topic_id;
+
 
 typedef enum {
     UNDEFINED = 0,
@@ -21,15 +21,24 @@ typedef struct {
 } Client;
 
 typedef struct {
-    int server_fd;
-    int use_workers;
-    int master_fd; // -1 unless this Server belongs to a worker thread
-    int error;
-
     Client clients[POLL_SIZE];
     struct pollfd fds[POLL_SIZE];
 
     uint32_t count;
+}Connection;
+
+typedef struct {
+    Connection conn;
+
+    int error;
+} Worker;
+
+typedef struct {
+    int server_fd;
+    int use_workers;
+    int master_fd;
+
+    Connection *conn;
 } Server;
 
 Server make_server(void);

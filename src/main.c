@@ -1,7 +1,7 @@
 #include "network.h"
-#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 int main(int argc, char **argv) {
     Server srv = make_server();
@@ -11,8 +11,7 @@ int main(int argc, char **argv) {
 
     if (argc == 2 && !strcmp(argv[1], "--workers")) {
         srv.use_workers = 1;
-    } else if (argc != 1 &&
-               !(argc == 2 && !strcmp(argv[1], "--no-workers"))) {
+    } else if (argc != 1 && !(argc == 2 && !strcmp(argv[1], "--no-workers"))) {
         fprintf(stderr, "usage: %s [--workers | --no-workers]\n", argv[0]);
         close(srv.server_fd);
         return 1;
@@ -20,8 +19,9 @@ int main(int argc, char **argv) {
 
     int err = server_las(&srv, 8080);
 
-    for (uint32_t i = 1; i < srv.count; i++)
-        close(srv.fds[i].fd);
+    if (srv.conn != NULL)
+        for (uint32_t i = 1; i < srv.conn->count; i++)
+            close(srv.conn->fds[i].fd);
 
     close(srv.server_fd);
 

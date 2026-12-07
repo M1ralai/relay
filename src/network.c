@@ -5,7 +5,6 @@
 // what is that but there is im completely sure. I will find out that after
 // implementing workers own structure.
 
-
 // some parts of the implementation are unnecessarily long, but
 // i don't want to introduce functions just to reduce line count.
 // i prefer keeping the actual control flow visible and separating
@@ -26,11 +25,24 @@
 #include <unistd.h>
 
 typedef enum {
+    CLIENT_ERROR = -2,
+    CLIENT_DISCONNECTED = -1,
+    CLIENT_OK = 0,
+    CLIENT_PUBLISHED = 1,
+} ClientEvent;
+
+typedef enum {
     WORKER_ADD,
     WORKER_AVAILABLE,
     WORKER_FULL,
     WORKER_PUBLISH,
 } WorkerMessageType;
+
+typedef struct {
+    topic_id topic;
+    size_t length;
+    char data[1024];
+} PublishMessage;
 
 typedef struct {
     WorkerMessageType type;
@@ -48,7 +60,7 @@ typedef struct {
 static int send_message(int fd, const char *message, size_t message_len) {
     size_t sent = 0;
 
-    // send doesn't guarantee sending whole message, do not forget that 
+    // send doesn't guarantee sending whole message, do not forget that
     while (sent < message_len) {
         ssize_t ns = send(fd, message + sent, message_len - sent, 0);
         if (ns < 0) {
@@ -64,8 +76,14 @@ static int send_message(int fd, const char *message, size_t message_len) {
     return 0;
 }
 
+static inline int worker_available(int master_fd) {
+    WorkerMessage message = {.type = WORKER_AVAILABLE};
+
+    return send_message(master_fd, (char *)&message, sizeof(message));
+}
+
 // socketpair uses SOCK_STREAM: one recv is not necessarily one whole message.
-// this message protocol isusing for the communication between workers and 
+// this message protocol isusing for the communication between workers and
 // master
 static int receive_message(int fd, WorkerMessage *message) {
     size_t received = 0;
@@ -91,69 +109,56 @@ static int receive_message(int fd, WorkerMessage *message) {
     return 0;
 }
 
-static void remove_client(Server *srv, uint32_t i) {
-    close(srv->fds[i].fd);
+static ClientEvent remove_client(Connection *con, uint32_t i) {
+    close(con->fds[i].fd);
 
-    srv->count--;
+    con->count--;
 
-    srv->fds[i] = srv->fds[srv->count];
-    srv->clients[i] = srv->clients[srv->count];
+    con->fds[i] = con->fds[con->count];
+    con->clients[i] = con->clients[con->count];
 
-    if (srv->master_fd >= 0) {
-        WorkerMessage message = {0};
-        message.type = WORKER_AVAILABLE;
-
-        if (send_message(srv->master_fd, (char *)&message, sizeof(message)) < 0)
-            srv->error = 1;
-    }
+    return CLIENT_DISCONNECTED;
 }
 
 // checks if the topic and subscription is okay for send
-static void broadcast(Server *srv, topic_id topic, const char *buffer,
+static void broadcast(Connection *conn, topic_id topic, const char *buffer,
                       size_t length) {
-    for (uint32_t j = 1; j < srv->count; j++) {
-        if (srv->clients[j].topic == topic && srv->clients[j].role == SUB) {
+    for (uint32_t j = 1; j < conn->count; j++) {
+        if (conn->clients[j].topic == topic && conn->clients[j].role == SUB) {
 
-            if (send_message(srv->fds[j].fd, buffer, length) < 0) {
+            if (send_message(conn->fds[j].fd, buffer, length) < 0) {
                 printf("subscriber send failed\n");
             }
         }
     }
 }
 
-// why there is taking a serer * and i? there is no abstraction so 
-// using that as a serperate  function is useless in my mind ofc, if
-// its used by non worker implementation too, thats the case of course
-// TODO: firt of all seperate that function for workers too
-static int handle_client(Server *srv, uint32_t i) {
-    if (srv->fds[i].revents & (POLLERR | POLLNVAL)) {
+static ClientEvent handle_client(Connection *conn, uint32_t i,
+                                 PublishMessage *published) {
+    if (conn->fds[i].revents & (POLLERR | POLLNVAL)) {
         printf("client socket error occurred\n");
-        remove_client(srv, i);
-        return -1;
+        return CLIENT_ERROR;
     }
 
-    if (srv->fds[i].revents & POLLIN) {
+    if (conn->fds[i].revents & POLLIN) {
         char buffer[1024];
 
-        ssize_t nr = recv(srv->fds[i].fd, buffer, sizeof(buffer), 0);
+        ssize_t nr = recv(conn->fds[i].fd, buffer, sizeof(buffer), 0);
 
         if (nr < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                return 0;
-            }
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                return CLIENT_OK;
 
             perror("recv");
-            remove_client(srv, i);
-            return -1;
+            return CLIENT_ERROR;
         }
 
         if (nr == 0) {
             printf("client disconnected\n");
-            remove_client(srv, i);
-            return -1;
+            return CLIENT_DISCONNECTED;
         }
 
-        if (srv->clients[i].role == UNDEFINED) {
+        if (conn->clients[i].role == UNDEFINED) {
             size_t index = 0;
 
             while (index < (size_t)nr && buffer[index] != ' ' &&
@@ -170,123 +175,119 @@ static int handle_client(Server *srv, uint32_t i) {
             const char *message;
 
             if (!strcmp(arg, "PUB")) {
-                srv->clients[i].role = PUB;
-                srv->clients[i].topic = 0;
+                conn->clients[i].role = PUB;
+                conn->clients[i].topic = 0;
 
                 message = "successfully been a publisher\n";
+
             } else if (!strcmp(arg, "SUB")) {
-                srv->clients[i].role = SUB;
-                srv->clients[i].topic = 0;
+                conn->clients[i].role = SUB;
+                conn->clients[i].topic = 0;
 
                 message = "successfully been a subscriber\n";
+
             } else {
                 message = "invalid role, expected PUB or SUB\n";
             }
 
-            if (send_message(srv->fds[i].fd, message, strlen(message)) < 0) {
-                remove_client(srv, i);
-                return -1;
-            }
+            if (send_message(conn->fds[i].fd, message, strlen(message)) < 0)
+                return CLIENT_ERROR;
 
-        } else if (srv->clients[i].role == PUB) {
-            if (srv->master_fd >= 0) {
-                WorkerMessage message = {0};
-                message.type = WORKER_PUBLISH;
-                message.topic = srv->clients[i].topic;
-                message.length = (size_t)nr;
-                memcpy(message.data, buffer, (size_t)nr);
+        } else if (conn->clients[i].role == PUB) {
 
-                if (send_message(srv->master_fd, (char *)&message,
-                                 sizeof(message)) < 0)
-                    srv->error = 1;
-            } else {
-                broadcast(srv, srv->clients[i].topic, buffer, (size_t)nr);
-            }
+            published->topic = conn->clients[i].topic;
+            published->length = (size_t)nr;
 
-        } else if (srv->clients[i].role == SUB) {
+            memcpy(published->data, buffer, (size_t)nr);
+
+            return CLIENT_PUBLISHED;
+
+        } else if (conn->clients[i].role == SUB) {
             const char *message = "you cannot send anything when you are "
                                   "subscriber wait for data bitch\n";
 
-            if (send_message(srv->fds[i].fd, message, strlen(message)) < 0) {
-                remove_client(srv, i);
-                return -1;
-            }
+            if (send_message(conn->fds[i].fd, message, strlen(message)) < 0)
+                return CLIENT_ERROR;
         }
 
-    } else if (srv->fds[i].revents & POLLHUP) {
+    } else if (conn->fds[i].revents & POLLHUP) {
         printf("client disconnected\n");
-        remove_client(srv, i);
-        return -1;
+        return CLIENT_DISCONNECTED;
     }
 
-    return 0;
+    return CLIENT_OK;
 }
+static ClientEvent add_client(Connection *conn, int new_socket) {
+    uint32_t i = conn->count;
 
-static void add_client(Server *srv, int new_socket) {
-    uint32_t i = srv->count;
+    conn->fds[i].fd = new_socket;
+    conn->fds[i].events = POLLIN;
+    conn->fds[i].revents = 0;
 
-    srv->fds[i].fd = new_socket;
-    srv->fds[i].events = POLLIN;
-    srv->fds[i].revents = 0;
+    conn->clients[i].role = UNDEFINED;
+    conn->clients[i].topic = 0;
 
-    srv->clients[i].role = UNDEFINED;
-    srv->clients[i].topic = 0;
-
-    srv->count++;
+    conn->count++;
 
     const char *message = "polled and get request\n";
 
     if (send_message(new_socket, message, strlen(message)) < 0) {
-        remove_client(srv, i);
+        remove_client(conn, i);
+        return CLIENT_ERROR;
     }
+
+    return CLIENT_OK;
 }
 
 // workers start with thsi function, so the worker is this function
+// this implementation will be restructured after
 static void *worker_main(void *arg) {
     int master_fd = *(int *)arg;
     free(arg);
 
-    // TODO: Change a Server struct using in this section to a new Worker struct
-    Server worker = {0};
-    worker.server_fd = -1;
+    Worker worker = {0};
     // addding masters fd created with pairsocket to a listening pool as a first
     // element, master have a prority over a existing connnections
-    worker.master_fd = master_fd;
-    worker.count = 1;
-    worker.fds[0].fd = master_fd;
-    worker.fds[0].events = POLLIN;
+    worker.conn.count = 1;
+    worker.conn.fds[0].fd = master_fd;
+    worker.conn.fds[0].events = POLLIN;
 
     while (!worker.error) {
-        int ready = poll(worker.fds, (nfds_t)worker.count, -1);
+        int ready = poll(worker.conn.fds, (nfds_t)worker.conn.count, -1);
 
         if (ready < 0) {
             if (errno == EINTR)
                 continue;
 
-            perror("worker poll");
+            perror("worker.conn.poll");
             break;
         }
 
-        if (worker.fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+        if (worker.conn.fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             WorkerMessage message;
 
             if (receive_message(master_fd, &message) < 0)
                 break;
 
             if (message.type == WORKER_ADD) {
-                if (worker.count >= WORKER_POLL_SIZE) {
+                if (worker.conn.count >= POLL_SIZE) {
                     // Reservations in master prevent this; fail on a bad
                     // handoff.
                     close(message.fd);
                     break;
                 }
 
-                add_client(&worker, message.fd);
+                if (add_client(&worker.conn, message.fd) < 0) {
+                    if (worker_available(master_fd) < 0) {
+                        worker.error = 1;
+                        break;
+                    }
+                }
 
-                // returns a master that there is no space for that, is 
+                // returns a master that there is no space for that, is
                 // there any checing for this message typr in master?
                 // i am not sure.
-                if (worker.count == WORKER_POLL_SIZE) {
+                if (worker.conn.count == POLL_SIZE) {
                     WorkerMessage full = {0};
                     full.type = WORKER_FULL;
 
@@ -295,27 +296,50 @@ static void *worker_main(void *arg) {
                         break;
                 }
             } else if (message.type == WORKER_PUBLISH) {
-                // broadcast sends every worker a same message, this time its a 
+                // broadcast sends every worker a same message, this time its a
                 // published message that came from  master
-                broadcast(&worker, message.topic, message.data, message.length);
+                broadcast(&worker.conn, message.topic, message.data,
+                          message.length);
             }
         }
 
-        if (worker.fds[0].revents & POLLNVAL)
+        if (worker.conn.fds[0].revents & POLLNVAL)
             break;
 
-        for (uint32_t i = 1; i < worker.count; i++) {
-            // after masters job this handles a client
-            if (worker.fds[i].revents && handle_client(&worker, i) < 0)
+        for (uint32_t i = 1; i < worker.conn.count; i++) {
+            PublishMessage msg;
+            ClientEvent event = 0;
+            if (worker.conn.fds[i].revents &&
+                (event = handle_client(&worker.conn, i, &msg)) < 0) {
+                remove_client(&worker.conn, i);
                 i--;
+
+                if (worker_available(master_fd) < 0) {
+                    worker.error = 1;
+                    break;
+                }
+            } else if (event == CLIENT_PUBLISHED) {
+
+                WorkerMessage message = {.type = WORKER_PUBLISH,
+                                         .topic = msg.topic,
+                                         .length = msg.length};
+
+                memcpy(message.data, msg.data, msg.length);
+
+                if (send_message(master_fd, (char *)&message, sizeof(message)) <
+                    0) {
+                    worker.error = 1;
+                    break;
+                }
+            }
         }
     }
 
     // Tell master this worker has stopped, but leave reads open for cleanup.
     shutdown(master_fd, SHUT_WR);
 
-    for (uint32_t i = 1; i < worker.count; i++)
-        close(worker.fds[i].fd);
+    for (uint32_t i = 1; i < worker.conn.count; i++)
+        close(worker.conn.fds[i].fd);
 
     // A complete ADD transfers ownership. Close any ADDs still in the socket
     // before master closes its write end. An incomplete ADD remains master's.
@@ -422,7 +446,7 @@ static int serve_workers(Server *srv) {
         uint32_t target = 0;
 
         // checks for the available worker
-        while (target < count && workers[target].count >= WORKER_POLL_SIZE - 1)
+        while (target < count && workers[target].count >= POLL_SIZE - 1)
             target++;
 
         // if there is no available worker then creates one
@@ -453,8 +477,8 @@ static int serve_workers(Server *srv) {
                 goto done;
             }
 
-            // creates a socket for communicating with sockets between master and 
-            // workers
+            // creates a socket for communicating with sockets between master
+            // and workers
             if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) {
                 free(worker_fd);
                 close(new_socket);
@@ -546,24 +570,28 @@ int server_las(Server *srv, uint16_t port) {
         return -1;
     }
 
-    srv->fds[0].fd = srv->server_fd;
-    srv->fds[0].events = POLLIN;
-    srv->fds[0].revents = 0;
-    srv->count = 1;
-
     printf("server listening on port %u \n", (unsigned)port);
-    
+
     // server with workers using this part
     if (srv->use_workers)
         return serve_workers(srv);
 
+    srv->conn = malloc(sizeof(Connection));
+    if (srv->conn == NULL)
+        return -1;
+
+    srv->conn->fds[0].fd = srv->server_fd;
+    srv->conn->fds[0].events = POLLIN;
+    srv->conn->fds[0].revents = 0;
+    srv->conn->count = 1;
+
     // server without workers, same implementation in first commits
-    // now i will say this part as depreceated but i am still using 
+    // now i will say this part as depreceated but i am still using
     // here as a part of code cause i am planning to make a benchmark
     // over large connection limits with worker and without worker
     // i will define benchmark conditions later.
     while (1) {
-        int ready = poll(srv->fds, (nfds_t)srv->count, -1);
+        int ready = poll(srv->conn->fds, (nfds_t)srv->conn->count, -1);
 
         if (ready < 0) {
             if (errno == EINTR)
@@ -573,12 +601,12 @@ int server_las(Server *srv, uint16_t port) {
             return -1;
         }
 
-        if (srv->fds[0].revents & (POLLERR | POLLNVAL | POLLHUP)) {
+        if (srv->conn->fds[0].revents & (POLLERR | POLLNVAL | POLLHUP)) {
             fprintf(stderr, "listening socket error\n");
             return -1;
         }
 
-        if (srv->fds[0].revents & POLLIN) {
+        if (srv->conn->fds[0].revents & POLLIN) {
             struct sockaddr_in client_address = {0};
             socklen_t addrlen = sizeof(client_address);
 
@@ -588,20 +616,25 @@ int server_las(Server *srv, uint16_t port) {
             if (new_socket < 0) {
                 perror("accept");
 
-            } else if (srv->count >= POLL_SIZE) {
+            } else if (srv->conn->count >= POLL_SIZE) {
                 close(new_socket);
 
             } else {
-                add_client(srv, new_socket);
+                add_client(srv->conn, new_socket);
             }
         }
 
-        for (uint32_t i = 1; i < srv->count; i++) {
-            if (!srv->fds[i].revents)
+        for (uint32_t i = 1; i < srv->conn->count; i++) {
+            if (!srv->conn->fds[i].revents)
                 continue;
-
-            if (handle_client(srv, i) < 0)
+            PublishMessage msg = {0};
+            ClientEvent event;
+            if ((event = handle_client(srv->conn, i, &msg)) < 0) {
+                remove_client(srv->conn, i);
                 i--;
+            } else if(event == CLIENT_PUBLISHED) {
+                broadcast(srv->conn, msg.topic, msg.data, msg.length);
+            }
         }
     }
 }

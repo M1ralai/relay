@@ -2,6 +2,7 @@
 #include "event.h"
 #include "log.h"
 #include "mailbox.h"
+#include "storage.h"
 
 // master only accepts connections, gives them to workers and replaces the
 // failed workers. published messages never pass through it: workers leave them
@@ -20,16 +21,14 @@
 // confused with a message:
 //   +OK <text>            command is accepted
 //   -ERR <text>           command is rejected
-//   MSG <topic> <data>    published message
+//   MSG <topic> <data>    published message, MSG <sequence> <topic> <data>
+//                         after SEQ
 
 // GENERAL TODO LIST
 //
 // Benchmark:
 // TODO: Define equivalent single-thread and multi-thread
 //       benchmark conditions.
-//       DONE:
-//          POLL_SIZE wrapped with ifndef and now with just adding
-//          -DPOLL_SIZE=x when compiling gives a size for system
 // TODO: Measure throughput, latency and resource consumption.
 // TODO: Evaluate IPC overhead and worker assignment strategies.
 
@@ -43,39 +42,6 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
-
-// longest line a client can send, '\n' included
-#define LINE_MAX_SIZE 1024
-
-// a stream of messages moves in blocks up to this size: one recv from the
-// publisher, one block in the mailboxes and one send for each subscriber.
-//
-// it is also the most bytes for one send. macos can take a part of the data and
-// still return ENOBUFS, then nobody knows how much was sent and trying again
-// would corrupt the stream. up to SO_SNDLOWAT it takes all or nothing, so
-// prepare_socket makes them equal.
-#ifndef BLOCK_MAX
-#define BLOCK_MAX (16u * 1024)
-#endif
-
-// how much the kernel keeps for a client that reads slowly, the rest waits in
-// our own buffer. macos would grow it up to 4 MB, but the whole machine shares
-// one pool for that (kern.ipc.nmbclusters, 2 KB each). when it is finished tcp
-// cannot send even the acks and everybody stops. the price is the speed of one
-// far client, it gets at most this much in one round trip.
-#ifndef CLIENT_SNDBUF
-#define CLIENT_SNDBUF (64 * 1024)
-#endif
-
-// lines in one publish
-#define PUBLISH_MAX (BLOCK_MAX - 64)
-
-#if PUBLISH_MAX < 2 * LINE_MAX_SIZE
-#error "BLOCK_MAX is too small, a read needs space after an incomplete line"
-#endif
-#if CLIENT_SNDBUF < BLOCK_MAX
-#error "a block must fit into CLIENT_SNDBUF, otherwise send can take a part of it"
-#endif
 
 // how long to wait before trying again when there is no fd or memory for a new
 // client or worker
@@ -93,6 +59,12 @@
 
 // drained buffers bigger than this are given back
 #define OUT_KEEP_MAX (64u * 1024)
+
+// there is one server in a process, topics and mailboxes are also shared. set by
+// server_las before any thread, then nobody changes it.
+static Config config;
+// most bytes of lines in one publish
+static size_t publish_size;
 
 typedef enum {
     CLIENT_ERROR = -2,
@@ -118,7 +90,8 @@ typedef struct {
     size_t length;
     // how many lines, so nobody has to count them while holding a lock
     uint32_t count;
-    char data[PUBLISH_MAX];
+    // publish_size bytes, belongs to the connection
+    char *data;
 } PublishLines;
 
 // one end of a worker <-> master socketpair, both ends are non-blocking
@@ -166,9 +139,9 @@ static int set_blocking(int fd, int blocking) {
     return 0;
 }
 
-// every socket that we send to needs this, see BLOCK_MAX
+// every socket that we send to needs this, see block_size in config.h
 static int prepare_socket(int fd) {
-    int size = BLOCK_MAX;
+    int size = (int)config.block_size;
 
     // linux does not let us change it, but there send always tells how much it
     // took
@@ -183,7 +156,7 @@ static int prepare_socket(int fd) {
 
 static int prepare_client(int fd) {
 #ifdef __APPLE__
-    int size = CLIENT_SNDBUF;
+    int size = (int)config.kernel_buffer;
 
     if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) < 0) {
         log_errno("setsockopt");
@@ -202,7 +175,7 @@ static ssize_t send_some(int fd, const char *data, size_t length,
     *is_starved = 0;
 
     while (sent < length) {
-        size_t size = length - sent < BLOCK_MAX ? length - sent : BLOCK_MAX;
+        size_t size = length - sent < config.block_size ? length - sent : config.block_size;
         ssize_t ns = -1;
 
 #ifdef RELAY_TEST_NO_MEMORY
@@ -374,12 +347,42 @@ static void retry_clients(Connection *conn) {
     }
 }
 
+static void free_connection(Connection *conn) {
+    if (conn->loop >= 0)
+        close(conn->loop);
+
+    subscribers_free(&conn->subscribers);
+    free(conn->input);
+    free(conn->output);
+    free(conn->numbered);
+    free(conn->clients);
+    free(conn->fds);
+    free(conn->index_of);
+    conn->loop = -1;
+    conn->input = NULL;
+    conn->output = NULL;
+    conn->numbered = NULL;
+    conn->numbered_capacity = 0;
+    conn->clients = NULL;
+    conn->fds = NULL;
+    conn->index_of = NULL;
+    conn->index_capacity = 0;
+}
+
 // first_fd is master for a worker, listener without workers
 static int open_connection(Connection *conn, int first_fd) {
-    conn->input = malloc(PUBLISH_MAX);
+    size_t count = (size_t)config.max_clients + 1;
 
-    if (conn->input == NULL) {
+    conn->loop = -1;
+    conn->input = malloc(publish_size);
+    conn->output = malloc(publish_size);
+    conn->clients = calloc(count, sizeof(*conn->clients));
+    conn->fds = calloc(count, sizeof(*conn->fds));
+
+    if (conn->input == NULL || conn->output == NULL || conn->clients == NULL ||
+        conn->fds == NULL) {
         log_errno("malloc");
+        free_connection(conn);
         return -1;
     }
 
@@ -387,7 +390,7 @@ static int open_connection(Connection *conn, int first_fd) {
 
     if (conn->loop < 0) {
         log_errno("event_open");
-        free(conn->input);
+        free_connection(conn);
         return -1;
     }
 
@@ -396,8 +399,7 @@ static int open_connection(Connection *conn, int first_fd) {
     conn->fds[0].events = 0;
 
     if (watch(conn, 0, POLLIN) < 0) {
-        close(conn->loop);
-        free(conn->input);
+        free_connection(conn);
         return -1;
     }
 
@@ -408,7 +410,7 @@ static int send_client(Connection *conn, uint32_t i, const char *message,
                        size_t length) {
     OutBuffer *out = &conn->clients[i].out;
 
-    if (out->len + length > CLIENT_OUT_MAX) {
+    if (out->len + length > config.client_buffer) {
         log_line("client is too slow");
         return -1;
     }
@@ -596,13 +598,7 @@ static void close_connection(Connection *conn) {
         close_client(conn, i);
 
     conn->count = 1;
-    close(conn->loop);
-    subscribers_free(&conn->subscribers);
-    free(conn->input);
-    conn->input = NULL;
-    free(conn->index_of);
-    conn->index_of = NULL;
-    conn->index_capacity = 0;
+    free_connection(conn);
 }
 
 static ClientEvent remove_client(Connection *con, uint32_t i) {
@@ -627,8 +623,33 @@ static inline size_t message_name_length(const char *buffer, size_t length) {
     return (size_t)((const char *)memchr(name, ' ', length - 4) - name);
 }
 
+// writes the lines with numbers once for all the clients that want it
+static int number_lines(Connection *conn, uint64_t sequence, uint32_t line_count,
+                        const char *buffer, size_t length) {
+    if (conn->numbered_len > 0)
+        return 0;
+
+    size_t needed = length + (size_t)line_count * (SEQUENCE_DIGITS + 1);
+
+    if (needed > conn->numbered_capacity) {
+        char *grown = realloc(conn->numbered, needed);
+
+        if (grown == NULL) {
+            log_errno("realloc");
+            return -1;
+        }
+
+        conn->numbered = grown;
+        conn->numbered_capacity = needed;
+    }
+
+    conn->numbered_len = topic_number_lines(
+        conn->numbered, sequence - line_count + 1, buffer, length);
+    return 0;
+}
+
 static void send_row(Connection *conn, uint32_t slot, uint64_t sequence,
-                     const char *buffer, size_t length) {
+                     uint32_t line_count, const char *buffer, size_t length) {
     uint32_t n = 0;
 
     while (n < conn->subscribers.rows[slot].count) {
@@ -646,7 +667,16 @@ static void send_row(Connection *conn, uint32_t slot, uint64_t sequence,
 
         client->received = sequence;
 
-        if (send_client(conn, i, buffer, length) == 0) {
+        int err = 0;
+
+        if (!client->is_numbered)
+            err = send_client(conn, i, buffer, length);
+        else if (number_lines(conn, sequence, line_count, buffer, length) < 0)
+            err = -1;
+        else
+            err = send_client(conn, i, conn->numbered, conn->numbered_len);
+
+        if (err == 0) {
             n++;
         } else {
             log_line("subscriber send failed");
@@ -666,9 +696,12 @@ static void send_row(Connection *conn, uint32_t slot, uint64_t sequence,
 // buffer is one or more "MSG <topic> <data>\n" lines of the same topic. client
 // gets it once, even if more than one of its subscriptions match.
 static void broadcast(Connection *conn, topic_id topic, uint32_t slot,
-                      uint64_t sequence, const char *buffer, size_t length) {
+                      uint64_t sequence, uint32_t line_count,
+                      const char *buffer, size_t length) {
+    conn->numbered_len = 0;
+
     if (subscribers_get(&conn->subscribers, slot, topic) != NULL)
-        send_row(conn, slot, sequence, buffer, length);
+        send_row(conn, slot, sequence, line_count, buffer, length);
 
     const SlotList *matches =
         subscribers_match(&conn->subscribers, slot, topic, buffer + 4,
@@ -680,7 +713,8 @@ static void broadcast(Connection *conn, topic_id topic, uint32_t slot,
     }
 
     for (uint32_t i = 0; i < matches->count; i++)
-        send_row(conn, matches->slots[i], sequence, buffer, length);
+        send_row(conn, matches->slots[i], sequence, line_count, buffer,
+                 length);
 }
 
 // takes whatever tcp gives us. one recv can carry half a line or many lines,
@@ -690,8 +724,8 @@ static ClientEvent read_client(Connection *conn, uint32_t i) {
     size_t size = client->read_size;
 
     // never more than one publish can carry, handle_input depends on this
-    if (size > PUBLISH_MAX - client->in_len)
-        size = PUBLISH_MAX - client->in_len;
+    if (size > publish_size - client->in_len)
+        size = publish_size - client->in_len;
 
     // continue from the line that was not complete, see finish_input
     memcpy(conn->input, client->inbuf, client->in_len);
@@ -730,14 +764,14 @@ static void finish_input(Connection *conn, Client *client) {
     // a big read is good only if it becomes big publishes. when topic changes
     // in every line it is hundreds of small ones, and everybody else would wait
     // until all of them are sent.
-    size_t expected = client->read_size / LINE_MAX_SIZE;
+    size_t expected = client->read_size / config.line_size;
 
     if (conn->input_actions > 2 * expected) {
-        if (client->read_size > LINE_MAX_SIZE)
+        if (client->read_size > config.line_size)
             client->read_size /= 2;
 
     } else if (conn->input_actions <= expected && conn->input_was_full &&
-               client->read_size < BLOCK_MAX) {
+               client->read_size < config.block_size) {
         client->read_size *= 2;
     }
 }
@@ -800,13 +834,57 @@ static int reserve_topic(Client *client) {
     return 0;
 }
 
+typedef struct {
+    // for the answers that are not constant
+    char text[64];
+    char *history;
+    size_t history_length;
+} Answer;
+
+static int parse_sequence(const char *text, size_t length, uint64_t *sequence) {
+    uint64_t value = 0;
+
+    // 19 digits always fit
+    if (length == 0 || length >= SEQUENCE_DIGITS)
+        return -1;
+
+    for (size_t i = 0; i < length; i++) {
+        if (text[i] < '0' || text[i] > '9')
+            return -1;
+        value = value * 10 + (uint64_t)(text[i] - '0');
+    }
+
+    *sequence = value;
+    return 0;
+}
+
+// "SYNC <token>" is answered with "+OK <token>". lines are handled in order, so
+// everything that client published before it is accepted at that point.
+static const char *sync_client(const char *line, size_t length,
+                               Answer *answer) {
+    const char *token = line + 5;
+    size_t token_length = length - 5;
+
+    if (token_length == 0 || token_length > 32)
+        return "-ERR expected SYNC <token>, at most 32 characters\n";
+
+    for (size_t i = 0; i < token_length; i++) {
+        if ((unsigned char)token[i] <= ' ' || token[i] == 127)
+            return "-ERR invalid character in token\n";
+    }
+
+    snprintf(answer->text, sizeof(answer->text), "+OK %.*s\n",
+             (int)token_length, token);
+    return answer->text;
+}
+
 // handles "PUB <topic>" and "SUB <topic>", line comes without its ending. can
 // be used many times by the same client, but always with the same role.
+// "SUB <topic> FROM <sequence>" is for the clients with numbers.
 // returns the answer for the client. history must be sent after the answer and
 // freed by the caller.
 static const char *join_topic(Connection *conn, uint32_t i, const char *line,
-                              size_t length, char **history,
-                              size_t *history_length) {
+                              size_t length, Answer *answer) {
     Client *client = &conn->clients[i];
     ClientRole role = UNDEFINED;
 
@@ -823,6 +901,18 @@ static const char *join_topic(Connection *conn, uint32_t i, const char *line,
 
     const char *name = line + 4;
     size_t name_length = length - 4;
+    const char *space = memchr(name, ' ', name_length);
+    uint64_t after = 0;
+
+    if (role == SUB && client->is_numbered && space != NULL) {
+        size_t rest = name_length - (size_t)(space - name);
+
+        if (rest < 7 || memcmp(space, " FROM ", 6) != 0 ||
+            parse_sequence(space + 6, rest - 6, &after) < 0)
+            return "-ERR expected SUB <topic> FROM <sequence>\n";
+
+        name_length = (size_t)(space - name);
+    }
 
     if (name_length == 0 || name_length > TOPIC_NAME_MAX)
         return "-ERR invalid topic length\n";
@@ -845,8 +935,11 @@ static const char *join_topic(Connection *conn, uint32_t i, const char *line,
             return "-ERR invalid wildcard\n";
     }
 
+    ClientTopic *joined_topic = find_topic(client, name, name_length);
+    int has_gap = 0;
+
     // joining the same topic again changes nothing
-    if (find_topic(client, name, name_length) == NULL) {
+    if (joined_topic == NULL) {
         Topic *topic = NULL;
 
         if (reserve_topic(client) == 0)
@@ -878,10 +971,28 @@ static const char *join_topic(Connection *conn, uint32_t i, const char *line,
         // reads the answer has to be routed to this worker.
         // history can use half of the free space, so a long one does not make
         // us disconnect the client.
-        if (role == SUB)
-            own->joined_at = topic_subscribe(
-                topic, conn->worker, (CLIENT_OUT_MAX - client->out.len) / 2,
-                history, history_length);
+        if (role == SUB) {
+            HistoryRequest request = {
+                .after = after,
+                .max_length = (config.client_buffer - client->out.len) / 2,
+                .is_numbered = client->is_numbered,
+            };
+            Joined joined = topic_subscribe(topic, conn->worker, request);
+
+            own->joined_at = joined.sequence;
+            has_gap = joined.has_gap;
+            answer->history = joined.history;
+            answer->history_length = joined.length;
+        }
+
+        joined_topic = own;
+    }
+
+    if (role == SUB && client->is_numbered) {
+        snprintf(answer->text, sizeof(answer->text), "+OK %llu %s\n",
+                 (unsigned long long)joined_topic->joined_at,
+                 has_gap ? "gap" : "complete");
+        return answer->text;
     }
 
     return role == PUB ? "+OK successfully been a publisher\n"
@@ -905,16 +1016,17 @@ static ClientEvent handle_input(Connection *conn, uint32_t i,
                              conn->input_len - conn->input_start)) != NULL) {
         const char *line = conn->input + conn->input_start;
         const char *message = NULL;
-        char *history = NULL;
-        size_t history_length = 0;
+        Answer answer = {.history = NULL};
         size_t length = (size_t)(newline - line);
 
         // too long, it is handled below like the ones without an end
-        if (length >= LINE_MAX_SIZE)
+        if (length >= config.line_size)
             break;
 
-        int is_join = length >= 4 && (!memcmp(line, "PUB ", 4) ||
-                                      !memcmp(line, "SUB ", 4));
+        int is_sync = length >= 5 && !memcmp(line, "SYNC ", 5);
+        int is_command = is_sync ||
+                         (length >= 4 && (!memcmp(line, "PUB ", 4) ||
+                                          !memcmp(line, "SUB ", 4)));
 
         if (client->role == PUB && length >= 5 && !memcmp(line, "SEND ", 5)) {
             const char *name = line + 5;
@@ -951,10 +1063,10 @@ static ClientEvent handle_input(Connection *conn, uint32_t i,
                           ? "-ERR invalid command, expected SEND <topic> <data>\n"
                           : "-ERR you are not a publisher of this topic\n";
 
-        } else if (client->role == PUB && !is_join) {
+        } else if (client->role == PUB && !is_command) {
             message = "-ERR invalid command, expected SEND <topic> <data>\n";
 
-        } else if (client->role == SUB && !is_join) {
+        } else if (client->role == SUB && !is_command) {
             message = "-ERR you cannot send anything when you are "
                       "subscriber wait for data bitch\n";
         }
@@ -970,18 +1082,25 @@ static ClientEvent handle_input(Connection *conn, uint32_t i,
             if (length > 0 && line[length - 1] == '\r')
                 length--;
 
-            message = join_topic(conn, i, line, length, &history,
-                                 &history_length);
+            if (is_sync) {
+                message = sync_client(line, length, &answer);
+            } else if (client->role == UNDEFINED && length == 3 &&
+                       !memcmp(line, "SEQ", 3)) {
+                client->is_numbered = 1;
+                message = "+OK messages have sequence numbers\n";
+            } else {
+                message = join_topic(conn, i, line, length, &answer);
+            }
         }
 
         conn->input_actions++;
 
         int err = send_client(conn, i, message, strlen(message));
 
-        if (err == 0 && history != NULL)
-            err = send_client(conn, i, history, history_length);
+        if (err == 0 && answer.history != NULL)
+            err = send_client(conn, i, answer.history, answer.history_length);
 
-        free(history);
+        free(answer.history);
 
         if (err < 0)
             return CLIENT_ERROR;
@@ -992,7 +1111,7 @@ static ClientEvent handle_input(Connection *conn, uint32_t i,
         return CLIENT_PUBLISHED;
     }
 
-    if (conn->input_len - conn->input_start >= LINE_MAX_SIZE) {
+    if (conn->input_len - conn->input_start >= config.line_size) {
         const char *message = "-ERR line is too long\n";
 
         if (send_client(conn, i, message, strlen(message)) < 0 ||
@@ -1046,7 +1165,7 @@ static ClientEvent handle_client(Connection *conn, uint32_t i,
 // owns new_socket after this call, closes it on failure
 static ClientEvent add_client(Connection *conn, int new_socket) {
     uint32_t i = conn->count;
-    char *inbuf = malloc(LINE_MAX_SIZE);
+    char *inbuf = malloc(config.line_size);
 
     if (inbuf == NULL || prepare_client(new_socket) < 0) {
         free(inbuf);
@@ -1067,7 +1186,8 @@ static ClientEvent add_client(Connection *conn, int new_socket) {
     conn->clients[i].received = 0;
     conn->clients[i].inbuf = inbuf;
     conn->clients[i].in_len = 0;
-    conn->clients[i].read_size = LINE_MAX_SIZE;
+    conn->clients[i].read_size = config.line_size;
+    conn->clients[i].is_numbered = 0;
     conn->clients[i].is_paused = 0;
     conn->clients[i].is_closing = 0;
     conn->clients[i].out = (OutBuffer){0};
@@ -1079,7 +1199,9 @@ static ClientEvent add_client(Connection *conn, int new_socket) {
         return CLIENT_ERROR;
     }
 
-    const char *message = "+OK polled and get request\n";
+    char message[64];
+
+    snprintf(message, sizeof(message), "+OK relay line=%u\n", config.line_size);
 
     if (send_client(conn, i, message, strlen(message)) < 0) {
         remove_client(conn, i);
@@ -1136,7 +1258,7 @@ static void deliver(Worker *worker) {
         // the rest is only released if we failed
         if (!worker->error)
             broadcast(&worker->conn, block->topic, block->slot, block->sequence,
-                      block->data, block->length);
+                      block->line_count, block->data, block->length);
 
         length += block->length;
         block = mailbox_release(worker->conn.worker, block);
@@ -1147,15 +1269,14 @@ static void deliver(Worker *worker) {
 
 // worker thread entry point
 static void *worker_main(void *arg) {
-    // master allocates and prepares this, worker frees it. it grows with
-    // POLL_SIZE so it cannot live on the thread stack.
+    // master allocates and prepares this, worker frees it.
     // the first poll entry is reserved for the master socket, master events are
     // processed before local client events.
     Worker *worker = arg;
     int master_fd = worker->conn.fds[0].fd;
 
     // what our own clients publish
-    PublishLines published;
+    PublishLines published = {.data = worker->conn.output};
 
     while (!worker->error) {
         if (worker->master.out.is_starved &&
@@ -1228,7 +1349,7 @@ static void *worker_main(void *arg) {
                     worker->error = 1;
 
                 } else if (message->type == WORKER_ADD) {
-                    if (worker->conn.count >= POLL_SIZE) {
+                    if (worker->conn.count > config.max_clients) {
                         // Reservations in master prevent this; fail on a bad
                         // handoff.
                         close(message->fd);
@@ -1325,7 +1446,7 @@ static int start_worker(WorkerInfo *info, struct pollfd *pfd, uint32_t index) {
     worker->conn.worker = index;
 
     // default is too small on macos, less than what prepare_socket asks for
-    int size = 2 * BLOCK_MAX;
+    int size = 2 * (int)config.block_size;
     int is_ready = 1;
 
     for (int i = 0; i < 2; i++) {
@@ -1422,19 +1543,19 @@ static void stop_worker(WorkerInfo *info, struct pollfd *pfd) {
 // whenever an assigned connection is released.
 
 static int serve_workers(Server *srv) {
-    struct pollfd *fds = calloc((size_t)srv->worker_count + 1, sizeof(*fds));
-    WorkerInfo *workers = calloc(srv->worker_count, sizeof(*workers));
+    struct pollfd *fds = calloc((size_t)config.workers + 1, sizeof(*fds));
+    WorkerInfo *workers = calloc(config.workers, sizeof(*workers));
     uint32_t count = 0;
     int accept_wait = 0;
 
     if (fds == NULL || workers == NULL)
         goto done;
 
-    mailbox_set_workers(srv->worker_count);
+    mailbox_init(&config);
 
     // all workers start here and their number never changes. count only grows
     // after a worker is really running, so done can clean a half finished start.
-    while (count < srv->worker_count) {
+    while (count < config.workers) {
         if (start_worker(&workers[count], &fds[count], count) < 0)
             goto done;
         count++;
@@ -1562,7 +1683,7 @@ static int serve_workers(Server *srv) {
         }
 
         // if even that one is full then there is no space in the server
-        if (workers[target].count >= POLL_SIZE - 1) {
+        if (workers[target].count >= config.max_clients) {
             close(new_socket);
             continue;
         }
@@ -1592,15 +1713,25 @@ done:
 }
 
 // listen and serve, completely stolen naming from golang
-int server_las(Server *srv, uint16_t port) {
+int server_las(Server *srv) {
     if (srv == NULL || srv->server_fd < 0)
         return -1;
+
+    const char *problem = config_check(&srv->config);
+
+    if (problem != NULL) {
+        log_line("invalid config: %s", problem);
+        return -1;
+    }
+
+    config = srv->config;
+    publish_size = config.block_size - 64;
 
     struct sockaddr_in address = {0};
 
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = INADDR_ANY;
-    address.sin_port = htons(port);
+    address.sin_port = htons((uint16_t)config.port);
 
     int err =
         bind(srv->server_fd, (struct sockaddr *)&address, sizeof(address));
@@ -1610,6 +1741,11 @@ int server_las(Server *srv, uint16_t port) {
         return -1;
     }
 
+    // before listen, nobody can connect while history is not complete
+    topic_init(&config);
+    if (config.data != NULL && storage_open(&config) < 0)
+        return -1;
+
     err = listen(srv->server_fd, SOMAXCONN);
 
     if (err < 0) {
@@ -1617,21 +1753,15 @@ int server_las(Server *srv, uint16_t port) {
         return -1;
     }
 
-    printf("server listening on port %u \n", (unsigned)port);
-
-    topic_set_history(srv->history);
+    printf("server listening on port %u \n", (unsigned)config.port);
 
     // accept must not block if the client leaves between poll and accept
     if (set_blocking(srv->server_fd, 0) < 0)
         return -1;
 
     // server with workers using this part
-    if (srv->use_workers) {
-        if (srv->worker_count < 1 || srv->worker_count > MAX_WORKERS)
-            return -1;
-
+    if (config.workers > 0)
         return serve_workers(srv);
-    }
 
     srv->conn = calloc(1, sizeof(Connection));
     if (srv->conn == NULL)
@@ -1649,7 +1779,7 @@ int server_las(Server *srv, uint16_t port) {
     // over large connection limits with worker and without worker
     // i will define benchmark conditions later.
     int accept_wait = 0;
-    PublishLines published;
+    PublishLines published = {.data = srv->conn->output};
 
     while (1) {
         if (srv->conn->has_starved)
@@ -1692,7 +1822,7 @@ int server_las(Server *srv, uint16_t port) {
                 log_errno("accept");
                 accept_wait = accept_should_wait();
 
-            } else if (srv->conn->count >= POLL_SIZE) {
+            } else if (srv->conn->count > config.max_clients) {
                 close(new_socket);
 
             } else {
@@ -1713,7 +1843,7 @@ int server_las(Server *srv, uint16_t port) {
                     published.data, published.length, published.count);
 
                 broadcast(srv->conn, result.id, result.slot, result.sequence,
-                          published.data, published.length);
+                          published.count, published.data, published.length);
                 event = handle_input(srv->conn, i, &published);
             }
 
@@ -1731,14 +1861,16 @@ void server_close(Server *srv) {
         srv->conn = NULL;
     }
 
+    storage_close();
+
     close(srv->server_fd);
     srv->server_fd = -1;
 }
 
-Server make_server(void) {
+Server make_server(const Config *given) {
     Server ret = {0};
     ret.server_fd = -1;
-    ret.master_fd = -1;
+    ret.config = *given;
 
     signal(SIGPIPE, SIG_IGN);
 

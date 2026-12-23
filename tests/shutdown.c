@@ -22,7 +22,7 @@ static int count_fds(void) {
 
 static void *serve(void *arg) {
     (void)arg;
-    server_las(&srv, port);
+    server_las(&srv);
     return NULL;
 }
 
@@ -53,9 +53,11 @@ int main(int argc, char **argv) {
 
     int before = count_fds();
 
-    srv = make_server();
-    srv.use_workers = 1;
-    srv.worker_count = 3;
+    Config wanted = config_default();
+    wanted.port = port;
+    wanted.workers = 3;
+    wanted.max_clients = 3;
+    srv = make_server(&wanted);
 
     pthread_t thread;
     pthread_create(&thread, NULL, serve, NULL);

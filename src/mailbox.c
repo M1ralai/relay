@@ -5,12 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-// publishers are paused while a mailbox has more than this. everything waits
-// behind these bytes, other topics too, so a big limit is only latency.
-#ifndef MAILBOX_MAX
-#define MAILBOX_MAX (32u * 1024)
-#endif
-
 typedef struct {
     int is_open;
     int wake;
@@ -31,17 +25,21 @@ typedef struct {
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static Mailbox boxes[MAX_WORKERS];
 static uint32_t worker_count = 0;
+static size_t length_max = 0;
 
 // changes only with the lock, but it is also read without it
 static uint32_t full_count = 0;
 
-void mailbox_set_workers(uint32_t count) { worker_count = count; }
+void mailbox_init(const Config *config) {
+    worker_count = config->workers;
+    length_max = config->mailbox_size;
+}
 
 // functions with _locked must be called while holding the lock
 
 static void change_length_locked(Mailbox *box, size_t length) {
-    int was_full = box->length >= MAILBOX_MAX;
-    int is_full = length >= MAILBOX_MAX;
+    int was_full = box->length >= length_max;
+    int is_full = length >= length_max;
 
     box->length = length;
 
@@ -112,6 +110,7 @@ int mailbox_publish(uint32_t worker, const char *name, size_t name_length,
     block->topic = published.id;
     block->slot = published.slot;
     block->sequence = published.sequence;
+    block->line_count = line_count;
 
     for (uint32_t i = 0; i < worker_count; i++) {
         Mailbox *box = &boxes[i];

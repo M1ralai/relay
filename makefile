@@ -12,8 +12,9 @@ LDFLAGS := $(SANFLAGS) -pthread
 RELEASEFLAGS := -Iinclude -MMD -MP -Werror -Wextra -Wall \
                 -Wpedantic -Wconversion -std=c99 -O2 -pthread
 
-# extra defines for both builds. objects do not track this, so clean first:
-# make clean && make release DEFS="-DPOLL_SIZE=4096"
+# extra defines for both builds, normal settings are options (see config.h).
+# objects do not track this, so clean first:
+# make clean && make release DEFS="-DRELAY_TEST_NO_MEMORY"
 DEFS ?=
 
 SRCDIR := src
@@ -47,6 +48,12 @@ $(LIBDIR)/release/%.o: $(SRCDIR)/%.c
 .PHONY: test
 test:
 	CC=$(CC) python3 tests/relay_test.py
+
+# go does not notice changes under src and include, the define makes it rebuild
+.PHONY: go-test
+go-test:
+	CGO_CFLAGS="-O2 -g -DRELAY_BUILD=$$(cat src/*.c include/*.h | cksum | cut -d' ' -f1)" \
+		go test -race -count=1 -timeout 120s .
 
 .PHONY: bench
 bench: release

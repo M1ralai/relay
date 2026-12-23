@@ -1,64 +1,66 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
+#include "config.h"
 #include "network.h"
+#include "storage.h"
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
-#define MAX_HISTORY 100000
+static sigset_t stop_signals;
 
-static int parse_number(const char *text, long min, long max, uint32_t *out) {
-    char *end = NULL;
-    long value = strtol(text, &end, 10);
+// saves what is waiting for the disk, then the signal does what it always does
+static void *wait_for_signal(void *arg) {
+    int number = 0;
 
-    if (end == text || *end != '\0' || value < min || value > max)
+    (void)arg;
+
+    if (sigwait(&stop_signals, &number) == 0) {
+        storage_close();
+        signal(number, SIG_DFL);
+        pthread_sigmask(SIG_UNBLOCK, &stop_signals, NULL);
+        raise(number);
+    }
+
+    return NULL;
+}
+
+// all other threads inherit the blocked signals, so call it before them
+static int catch_signals(void) {
+    pthread_t thread;
+
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
+
+    if (pthread_create(&thread, NULL, wait_for_signal, NULL) != 0)
         return -1;
 
-    *out = (uint32_t)value;
+    pthread_detach(thread);
     return 0;
 }
 
 int main(int argc, char **argv) {
-    Server srv = make_server();
+    Config config = config_default();
+
+    if (config_parse(&config, argc, argv) < 0)
+        return 1;
+
+    Server srv = make_server(&config);
 
     if (srv.server_fd < 0)
         return 1;
 
-    int valid = 1;
-    uint32_t port = 8080;
-
-    for (int i = 1; i < argc && valid; i++) {
-        if (!strcmp(argv[i], "--no-workers")) {
-            srv.use_workers = 0;
-
-        } else if (!strcmp(argv[i], "--workers")) {
-            srv.use_workers = 1;
-            srv.worker_count = DEFAULT_WORKERS;
-
-            // number is optional
-            if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0)
-                valid = parse_number(argv[++i], 1, MAX_WORKERS,
-                                     &srv.worker_count) == 0;
-
-        } else if (!strcmp(argv[i], "--history") && i + 1 < argc) {
-            valid = parse_number(argv[++i], 0, MAX_HISTORY, &srv.history) == 0;
-
-        } else if (!strcmp(argv[i], "--port") && i + 1 < argc) {
-            valid = parse_number(argv[++i], 1, UINT16_MAX, &port) == 0;
-
-        } else {
-            valid = 0;
-        }
-    }
-
-    if (!valid) {
-        fprintf(stderr,
-                "usage: %s [--workers [1-%d] | --no-workers] "
-                "[--history 0-%d] [--port 1-65535]\n",
-                argv[0], MAX_WORKERS, MAX_HISTORY);
+    if (config.data != NULL && catch_signals() < 0) {
+        fprintf(stderr, "signal thread could not be started\n");
         server_close(&srv);
         return 1;
     }
 
-    int err = server_las(&srv, (uint16_t)port);
+    int err = server_las(&srv);
 
     server_close(&srv);
 

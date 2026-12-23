@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "config.h"
+
 // interested workers are kept as bits of a uint64_t
 #define MAX_WORKERS 64
 
@@ -12,17 +14,10 @@
 // never reused, so a late message cannot reach subscribers of another topic
 typedef uint32_t topic_id;
 
-// topics without any client are kept only for their history. when there are more
-// than this, the one that is unused for the longest time is deleted.
-#ifndef HISTORY_TOPICS_MAX
-#define HISTORY_TOPICS_MAX 10000
-#endif
-
 typedef struct Topic Topic;
 
-// how many messages are kept for every topic, 0 keeps nothing. call it before
-// any other function here.
-void topic_set_history(uint32_t count);
+// call it before any other function here
+void topic_init(const Config *config);
 
 // a subscriber can also open a filter with wildcards, it is stored like a topic:
 //   ev/+/nem   + matches exactly one level
@@ -44,14 +39,42 @@ int topic_has_name(const Topic *topic, const char *name, size_t length);
 int topic_is_wildcard(const Topic *topic);
 int topic_matches(const Topic *filter, const char *name, size_t length);
 
-// every published message has a sequence number, common for all topics.
-// returns the last one: what comes later belongs to the new subscriber, what
-// came before can only be in history.
-// history is allocated here (NULL if there is nothing), caller frees it. if it
-// does not fit into max_length then the oldest messages are left out.
-uint64_t topic_subscribe(Topic *topic, uint32_t worker, size_t max_length,
-                         char **history, size_t *length);
+// every published message has a sequence number, common for all topics. it only
+// grows and is never used again, also not after a restart: every start jumps
+// far ahead.
+
+typedef struct {
+    // only what comes after this, 0 is the whole history
+    uint64_t after;
+    // most bytes of history, the oldest messages are left out
+    size_t max_length;
+    // write the sequence numbers too, see topic_number_lines
+    int is_numbered;
+} HistoryRequest;
+
+typedef struct {
+    // the last one: what comes later belongs to the new subscriber, what came
+    // before can only be in history
+    uint64_t sequence;
+
+    // allocated here (NULL if there is nothing), caller frees it
+    char *history;
+    size_t length;
+
+    // some messages after the wanted one are, or could be, gone. it is never 0
+    // when something is missing, but can be 1 when nothing is.
+    int has_gap;
+} Joined;
+
+Joined topic_subscribe(Topic *topic, uint32_t worker, HistoryRequest request);
 void topic_unsubscribe(Topic *topic, uint32_t worker);
+
+// "MSG <topic> <data>\n" lines become "MSG <sequence> <topic> <data>\n". first
+// line has the number first, others follow it. out needs space for
+// SEQUENCE_DIGITS + 1 more bytes for every line. returns the new length.
+#define SEQUENCE_DIGITS 20
+size_t topic_number_lines(char *out, uint64_t first, const char *lines,
+                          size_t length);
 
 // is there any reason to publish to this topic
 int topic_is_wanted(Topic *topic);
@@ -69,5 +92,47 @@ typedef struct {
 // line_count must be correct, counting them here would keep everybody waiting.
 Published topic_publish(const char *name, size_t name_length, const char *lines,
                         size_t length, uint32_t line_count);
+
+// the rest is for storage.h
+
+// adds a saved line ("MSG <topic> <data>\n") to history. a line that is not
+// newer than the last one of its topic is ignored, so the same line can come
+// twice. returns 1 if it is not a valid line, -1 if there is no memory.
+int topic_load(uint64_t sequence, const char *line, size_t length);
+
+// what is known about the messages that are not in history anymore. it is only
+// correct if everything was saved before the exit.
+typedef struct {
+    // every message that is missing without a trace is older than this
+    uint64_t forgotten;
+    // --history of that run
+    uint32_t history;
+} TopicState;
+
+TopicState topic_get_state(void);
+
+// call it once after the last line. state is from the last run, NULL if it did
+// not exit normally. returns -1 if there is no memory.
+int topic_finish_load(const TopicState *state);
+
+// calls storage_rotate and returns the sequence number at that moment
+uint64_t topic_start_snapshot(void);
+
+// start with zeros
+typedef struct {
+    size_t bucket;
+    topic_id id;
+    uint64_t sequence;
+} TopicCursor;
+
+// returns -1 to stop
+typedef int (*TopicLineFunction)(void *context, uint64_t sequence,
+                                 const char *line, size_t length);
+
+// calls the function with the lines up to last, but only around max_length
+// bytes at once because it holds the lock. returns 1 if there is more, 0 at the
+// end, -1 if the function did. can give a line more than once.
+int topic_copy_history(TopicCursor *cursor, uint64_t last, size_t max_length,
+                       TopicLineFunction function, void *context);
 
 #endif

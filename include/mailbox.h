@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "config.h"
 #include "topic.h"
 
 // workers give published blocks directly to each other, master is not involved.
@@ -18,7 +19,9 @@ typedef struct Block {
 
     topic_id topic;
     uint32_t slot;
+    // of the last line
     uint64_t sequence;
+    uint32_t line_count;
 
     size_t length;
     // it is in the same allocation, after next
@@ -29,7 +32,7 @@ typedef struct Block {
 } Block;
 
 // call it before any other function here, while there are no workers
-void mailbox_set_workers(uint32_t count);
+void mailbox_init(const Config *config);
 
 // wake is from event_add_wake, it must stay valid until close
 void mailbox_open(uint32_t worker, int wake);

@@ -9,6 +9,8 @@ import glob
 import os
 import random
 import selectors
+import shutil
+import signal
 import socket
 import statistics
 import struct
@@ -22,6 +24,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "lib", "test")
 CC = os.environ.get("CC", "clang")
 FIRST_PORT = 18100
+# for a client, long because the no_memory build is slow on purpose
+TIMEOUT = 30
 
 ASAN = ["-fsanitize=address,undefined"]
 TSAN = ["-fsanitize=thread"]
@@ -29,18 +33,10 @@ TSAN = ["-fsanitize=thread"]
 BUILDS = {
     "asan": ASAN,
     "tsan": TSAN,
-    "tiny_poll": ASAN + ["-DPOLL_SIZE=4"],
-    "small_limits": ASAN + ["-DHISTORY_TOPICS_MAX=5", "-DCLIENT_OUT_MAX=100000"],
-    "small_mailbox": ASAN + ["-DMAILBOX_MAX=2048"],
-    # server is faster than what python can read, nobody should be dropped in the
-    # tests that wait for every message
-    "patient": ASAN + ["-DCLIENT_OUT_MAX=100000000"],
-    "patient_small_mailbox": ASAN + ["-DCLIENT_OUT_MAX=100000000", "-DMAILBOX_MAX=2048"],
     "faults": ASAN + ["-DRELAY_TEST_FAULTS=1"],
     "faults_tsan": TSAN + ["-DRELAY_TEST_FAULTS=1"],
     "failing_restart": ASAN + ["-DRELAY_TEST_FAULTS=2"],
-    # sending is slow there, so clients are allowed to fall behind more
-    "no_memory": ASAN + ["-DRELAY_TEST_NO_MEMORY", "-DCLIENT_OUT_MAX=100000000"],
+    "no_memory": ASAN + ["-DRELAY_TEST_NO_MEMORY"],
 }
 
 
@@ -50,8 +46,7 @@ BUILDS = {
 class Client:
     def __init__(self, server, *commands):
         self.server = server
-        self.sock = socket.create_connection(("127.0.0.1", server.port), 5)
-        self.sock.settimeout(5)
+        self.sock = socket.create_connection(("127.0.0.1", server.port), TIMEOUT)
         self.file = self.sock.makefile("rb")
         self.expect_ok()
         for command in commands:
@@ -91,7 +86,7 @@ class Client:
         except (TimeoutError, BlockingIOError):
             pass
         finally:
-            self.sock.settimeout(5)
+            self.sock.settimeout(TIMEOUT)
 
     def is_closed(self, seconds=5):
         self.sock.settimeout(seconds)
@@ -191,6 +186,15 @@ def run_threads(functions):
         thread.join()
     if errors:
         raise errors[0]
+
+
+def settled_fd_count(server):
+    """Workers can still be starting, and the last clients leaving."""
+    count = -1
+    while (now := server.fd_count()) != count:
+        count = now
+        time.sleep(0.2)
+    return count
 
 
 def wait_for_fds(server, expected):
@@ -517,7 +521,7 @@ def test_join_with_full_history(server):
 
 
 def test_unused_topics_are_deleted(server):
-    """small_limits build: history of the last 5 unused topics is kept."""
+    """small limits: history of the last 5 unused topics is kept."""
     for i in range(9):
         publisher = server.client(f"PUB unused/{i}")
         publisher.send(f"SEND unused/{i} v", "x")
@@ -531,7 +535,7 @@ def test_unused_topics_are_deleted(server):
 
 
 def test_long_history_is_cut(server):
-    """small_limits build: newest part is sent, client is not disconnected."""
+    """small limits: newest part is sent, client is not disconnected."""
     publisher = server.client("PUB long")
     publisher.send(*[f"SEND long {i:0900}" for i in range(300)], "x")
     publisher.expect_error()
@@ -543,6 +547,566 @@ def test_long_history_is_cut(server):
         numbers.append(int(line.split()[2]))
     assert numbers == list(range(300 - len(numbers), 300)), numbers
     assert 40 < len(numbers) < 60, len(numbers)
+
+
+# --- storage. these start their own servers, the given one only has options ---
+
+
+class Saved:
+    """A server with a directory that can be restarted."""
+
+    def __init__(self, server, history):
+        self.given = server
+        self.history = history
+        self.path = f"{OUT}/data-{server.port}"
+        shutil.rmtree(self.path, ignore_errors=True)
+        self.start()
+
+    running = []
+
+    def start(self):
+        options = [*self.given.options, "--history", str(self.history), "--data", self.path]
+        self.server = Server(self.given.binary, options, self.given.port + 50)
+        self.running.append(self.server)
+
+    def terminate(self):
+        """Clean exit, everything must be on disk."""
+        process = self.server.process
+        process.send_signal(signal.SIGTERM)
+        code = process.wait(20)
+        self.server.log.seek(0)
+        log = self.server.log.read()
+        self.server.log.close()
+        assert code == -signal.SIGTERM, f"exited with {code}\n{log[-3000:]}"
+        assert "Sanitizer" not in log and "runtime error" not in log, log[-3000:]
+        return log
+
+    def crash(self):
+        problem = self.server.stop()
+        assert problem is None, problem
+
+    def publish(self, topic, messages):
+        """Returns after the server handled all of them."""
+        publisher = self.server.client(f"PUB {topic}")
+        publisher.send(*[f"SEND {topic} {message}" for message in messages], "x")
+        publisher.expect_error()
+        publisher.close()
+
+    def expect(self, topic, *lines):
+        subscriber = self.server.client(f"SUB {topic}")
+        subscriber.expect(*[f"MSG {line}" for line in lines])
+        subscriber.expect_silence()
+        subscriber.close()
+
+    def files(self):
+        return sorted(name for name in os.listdir(self.path) if name not in ("lock", "clean"))
+
+    def wait_for_files(self, count):
+        for _ in range(100):
+            if len(self.files()) == count and not any(".tmp" in f for f in self.files()):
+                return
+            time.sleep(0.05)
+        raise AssertionError(self.files())
+
+
+def test_history_after_restart(server):
+    saved = Saved(server, 3)
+    for i in range(10):
+        saved.publish(f"s/{'ab'[i % 2]}", [i])
+    for _ in range(3):
+        saved.terminate()
+        saved.start()
+        saved.expect("s/a", "s/a 4", "s/a 6", "s/a 8")
+        # order of different topics is also the same
+        saved.expect("s/#", *[f"s/{'ab'[i % 2]} {i}" for i in range(4, 10)])
+    saved.publish("s/a", ["new"])
+    saved.expect("s/#", "s/b 5", "s/a 6", "s/b 7", "s/a 8", "s/b 9", "s/a new")
+    saved.terminate()
+
+
+def test_last_messages_before_exit(server):
+    """SIGTERM right after publishing."""
+    saved = Saved(server, 100000)
+    for turn in range(3):
+        saved.publish("exit", [f"{turn}.{i}" for i in range(5000)])
+        saved.terminate()
+        saved.start()
+    saved.expect("exit", *[f"exit {t}.{i}" for t in range(3) for i in range(5000)])
+    saved.terminate()
+
+
+def test_smaller_history_after_restart(server):
+    saved = Saved(server, 10)
+    saved.publish("size", range(10))
+    saved.terminate()
+    saved.history = 2
+    saved.start()
+    saved.expect("size", "size 8", "size 9")
+    saved.terminate()
+
+
+def test_history_after_crash(server):
+    """SIGKILL during a stream: no hole, and only the newest can be missing."""
+    saved = Saved(server, 100000)
+    sent = 0
+    expected_start = 0
+    for turn in range(6):
+        subscriber = saved.server.client("SUB crash/live")
+        for _ in range(sent - expected_start):
+            subscriber.line()
+        publisher = saved.server.client("PUB crash/live", "PUB crash/other")
+        end = time.time() + 0.3 + random.random() / 2
+        received = []  # when, how many
+        while time.time() < end:
+            for i in range(sent, sent + 50):
+                publisher.send(f"SEND crash/live {i}", f"SEND crash/other {i}")
+            subscriber.expect(*[f"MSG crash/live {i}" for i in range(sent, sent + 50)])
+            sent += 50
+            received.append((time.time(), sent))
+            time.sleep(0.004)  # all turns together must fit into history
+        old = [count for when, count in received if when < time.time() - 0.25]
+        saved.crash()
+        saved.start()
+
+        reader = saved.server.client("SUB crash/live")
+        saved.publish("crash/live", [f"end{turn}"])
+        numbers = []
+        while (line := reader.line()) != f"MSG crash/live end{turn}":
+            if " end" not in line:
+                numbers.append(int(line.split()[2]))
+        hole = next((n for i, n in enumerate(numbers) if i != n), None)
+        assert hole is None, f"hole before {hole}, {len(numbers)} lines, {sent} sent, turn {turn}"
+        assert len(numbers) >= max(old, default=0), f"{len(numbers)} lines, {old[-1]} were old, turn {turn}"
+        sent = len(numbers)
+        # the ends of the earlier turns are in history too
+        expected_start = -(turn + 1)
+    saved.crash()
+
+
+def test_snapshots(server):
+    """small log: old files are deleted, nothing is lost or repeated."""
+    saved = Saved(server, 50)
+    model = {}
+    number = 0
+    for _ in range(4):
+        for _ in range(60):
+            topic = f"snap/{random.randrange(40)}"
+            messages = [f"{number + i} {'x' * random.randrange(300)}" for i in range(20)]
+            number += len(messages)
+            saved.publish(topic, messages)
+            model[topic] = (model.get(topic, []) + messages)[-50:]
+        assert len(saved.files()) <= 4, saved.files()
+        random.choice([saved.terminate, lambda: (time.sleep(0.3), saved.crash())])()
+        saved.start()
+        for topic, messages in model.items():
+            saved.expect(topic, *[f"{topic} {message}" for message in messages])
+        saved.wait_for_files(2)
+    size = sum(os.path.getsize(f"{saved.path}/{name}") for name in saved.files())
+    assert size < 2000 * 400, size
+    saved.terminate()
+
+
+def test_snapshot_with_new_topics(server):
+    """Many topics are created while snapshots are taken."""
+    saved = Saved(server, 2)
+    count = 6000
+    names = [f"grow/{i}" for i in range(count)]
+
+    def publish(part):
+        for start in range(part, count, 400):
+            chosen = names[start : start + 100]
+            publisher = saved.server.client()
+            publisher.send(*[f"PUB {n}" for n in chosen], *[f"SEND {n} v" for n in chosen], "x")
+            publisher.expect_ok(len(chosen))
+            publisher.expect_error()
+            publisher.close()
+
+    run_threads([lambda part=part: publish(part) for part in range(0, 400, 100)])
+    saved.terminate()
+    saved.start()
+    subscriber = saved.server.client("SUB grow/#")
+    got = [subscriber.line() for _ in range(count)]
+    assert sorted(got) == sorted(f"MSG {n} v" for n in names)
+    subscriber.expect_silence()
+    saved.terminate()
+
+
+def test_unused_topics_after_restart(server):
+    """small log: the newest topics are the ones that stay."""
+    saved = Saved(server, 3)
+    for i in range(30):
+        saved.publish(f"unused/{i}", ["v" * 100])
+        time.sleep(0.02)
+    for _ in range(2):
+        time.sleep(0.2)
+        saved.terminate()
+        saved.start()
+        saved.expect("unused/#", *[f"unused/{i} {'v' * 100}" for i in range(25, 30)])
+    saved.terminate()
+
+
+def test_slow_disk(server):
+    """small disk buffer: a snapshot repairs what could not be written."""
+    saved = Saved(server, 200)
+    for turn in range(3):
+        saved.publish("slow", [f"{turn} {i} {'x' * 100}" for i in range(3000)])
+        saved.publish("slow/2", [turn])
+        saved.terminate()
+        saved.start()
+        saved.expect("slow", *[f"slow {turn} {i} {'x' * 100}" for i in range(2800, 3000)])
+        saved.expect("slow/2", *[f"slow/2 {i}" for i in range(turn + 1)])
+    saved.terminate()
+
+
+def test_disk_fails_for_a_while(server):
+    """small log: publishing continues, and everything is saved later."""
+    if os.geteuid() == 0:
+        print("test_disk_fails_for_a_while is skipped, root can write everywhere")
+        return
+    saved = Saved(server, 100)
+    saved.publish("disk", ["first"])
+    os.chmod(saved.path, 0o500)
+    try:
+        for i in range(100):
+            saved.publish("disk", [f"{i} {'x' * 500}"])
+        time.sleep(0.3)
+        saved.server.check_alive()
+        before = saved.server.cpu_seconds()
+        time.sleep(0.5)
+        assert saved.server.cpu_seconds() - before < 0.2
+    finally:
+        os.chmod(saved.path, 0o700)
+    time.sleep(3.5)
+    saved.crash()
+    with open(f"{OUT}/{saved.server.port}.log") as log:
+        text = log.read()
+    assert "not being saved" in text and "saved again" in text, text
+    saved.start()
+    saved.expect("disk", *[f"disk {i} {'x' * 500}" for i in range(100)])
+    saved.terminate()
+
+
+def test_damaged_files(server):
+    saved = Saved(server, 100)
+    saved.publish("damaged", range(10))
+    time.sleep(0.1)
+    saved.publish("damaged", range(10, 20))
+    saved.terminate()
+    log = f"{saved.path}/{saved.files()[-1]}"
+    with open(log, "rb") as file:
+        whole = file.read()
+
+    def load(content, expected, message):
+        for name in saved.files():
+            os.remove(f"{saved.path}/{name}")
+        with open(f"{saved.path}/log-1", "wb") as file:
+            file.write(content)
+        saved.start()
+        saved.expect("damaged", *[f"damaged {i}" for i in range(expected)])
+        saved.wait_for_files(3 if message == "is damaged" else 2)
+        assert (message or "storage") in saved.terminate() or message is None
+        # what could be read is still there without the old file
+        saved.start()
+        saved.expect("damaged", *[f"damaged {i}" for i in range(expected)])
+        saved.terminate()
+
+    load(whole, 20, None)
+    load(whole[:-5], 10, "not complete")
+    load(whole + b"\1\2\3", 20, "not complete")
+    load(whole[:-5] + b"X" + whole[-4:], 10, "is damaged")
+    load(whole + bytes(4096), 20, "is damaged")
+    load(b"this is not a log file at all, but it is long", 0, "is damaged")
+    load(b"", 0, None)
+
+
+def test_directory_errors(server):
+    saved = Saved(server, 3)
+    common = [saved.given.binary, "--port", str(server.port + 40), "--no-workers"]
+
+    def fails(*options, text):
+        result = subprocess.run([*common, *options], capture_output=True, text=True, timeout=10)
+        assert result.returncode == 1 and text in result.stderr, result
+
+    fails("--history", "3", "--data", saved.path, text="used by another server")
+    fails("--history", "3", "--data", f"{saved.path}/no/such", text="No such file")
+    fails("--history", "3", "--data", saved.given.binary, text="Not a directory")
+    fails("--data", saved.path, text="needs --history")
+    fails("--history", "3", "--block-size", "2048", "--line-size", "1024", text="--block-size")
+    fails("--port", "70000", text="invalid option")
+    saved.server.check_alive()
+    saved.terminate()
+
+
+def test_saving_uses_no_idle_cpu(server):
+    saved = Saved(server, 3)
+    saved.publish("idle", range(100))
+    time.sleep(1.5)
+    test_idle_uses_no_cpu(saved.server)
+    saved.terminate()
+
+
+# --- sequence numbers, resuming and acknowledgements ---
+
+
+class Resuming:
+    """A subscriber that continues where it was."""
+
+    def __init__(self, topic):
+        self.topic = topic
+        self.position = 0
+        self.received = []
+        self.client = None
+
+    def connect(self, server):
+        """Returns True if server says that something can be missing."""
+        self.client = server.client("SEQ")
+        self.client.send(f"SUB {self.topic} FROM {self.position}")
+        ok, sequence, state = self.client.line().split()
+        assert ok == "+OK" and state in ("gap", "complete"), (ok, state)
+        self.joined = int(sequence)
+        return state == "gap"
+
+    def read(self):
+        line = self.client.line()
+        kind, sequence, topic, data = line.split(" ", 3)
+        assert kind == "MSG" and int(sequence) > self.position, (line, self.position)
+        self.position = int(sequence)
+        self.received.append(data)
+        return data
+
+    def disconnect(self):
+        self.client.close(reset=random.random() < 0.5)
+
+
+def test_sync(server):
+    client = server.client()
+    client.send("SYNC before")
+    client.expect("+OK before")
+    subscriber = server.client("SUB sync")
+    client.send("PUB sync", "SEND sync 1", "SEND sync 2", "SYNC a", "SEND sync 3", "SYNC b")
+    client.expect_ok()
+    client.expect("+OK a", "+OK b")
+    subscriber.expect("MSG sync 1", "MSG sync 2", "MSG sync 3")
+    subscriber.send("SYNC " + "x" * 32, "SYNC " + "x" * 33, "SYNC ", "SYNC a b")
+    subscriber.expect("+OK " + "x" * 32)
+    for _ in range(3):
+        subscriber.expect_error()
+
+
+def test_sequence_commands(server):
+    client = server.client("SEQ")
+    for bad in ["x", "-1", "1x", "", "1 2", "9" * 20]:
+        client.send(f"SUB s/a FROM {bad}")
+        client.expect_error("FROM")
+    client.send("SUB s/a TO 3", "SUB s/a", "SUB s/a", "SUB s/+", "SEQ")
+    client.expect_error("FROM")
+    first = client.line().split()
+    assert client.line().split() == first and first[2] == "complete", first
+    client.expect_ok()
+    client.expect_error()
+
+    # one that did not ask for the numbers gets the usual lines
+    plain = server.client("SUB s/a")
+    plain.send("SUB s/b FROM 1")
+    plain.expect_error("character")
+    publisher = server.client("PUB s/a", "PUB s/b")
+    publisher.send("SEND s/a 1", "SEND s/a 2", "SEND s/b 3", "SYNC x")
+    publisher.expect("+OK x")
+    plain.expect("MSG s/a 1", "MSG s/a 2")
+    base = int(client.line().split()[1])
+    assert base > int(first[1])
+    client.expect(f"MSG {base + 1} s/a 2", f"MSG {base + 2} s/b 3")
+
+
+def test_numbers_change_length(server):
+    """Every line of big blocks has the right number."""
+    client = server.client("SEQ")
+    client.send("SUB numbers")
+    before = int(client.line().split()[1])
+    publisher = server.client("PUB numbers")
+    count = 20000
+    publisher.send(*[f"SEND numbers {i}" for i in range(count)])
+    first = int(client.line().split()[1])
+    assert first > before
+    client.expect(*[f"MSG {first + i} numbers {i}" for i in range(1, count)])
+
+
+def test_resume_without_history(server):
+    subscriber = Resuming("none")
+    assert not subscriber.connect(server)
+    subscriber.position = subscriber.joined
+    subscriber.disconnect()
+    assert subscriber.connect(server), "nothing is kept, so it can be missing"
+
+
+def stream_with_disconnects(server, topic, publish_topics, count):
+    """Returns the subscriber and how many times it was told about a gap."""
+    subscriber = Resuming(topic)
+    subscriber.connect(server)
+    subscriber.position = subscriber.joined
+    gaps = []
+
+    def publish():
+        publisher = server.client(*[f"PUB {t}" for t in publish_topics])
+        for start in range(0, count, 50):
+            publisher.send(
+                *[
+                    f"SEND {publish_topics[i % len(publish_topics)]} {i}"
+                    for i in range(start, start + 50)
+                ],
+                f"SYNC {start}",
+            )
+            publisher.expect(f"+OK {start}")
+            time.sleep(0.001)
+        publisher.send(f"SEND {publish_topics[0]} end")
+
+    def receive():
+        while True:
+            for _ in range(random.randrange(1, 800)):
+                if subscriber.read() == "end":
+                    return
+            subscriber.disconnect()
+            time.sleep(random.random() / 20)
+            if subscriber.connect(server):
+                gaps.append(len(subscriber.received))
+
+    run_threads([publish, receive])
+    return subscriber, gaps
+
+
+def test_resume_a_stream(server):
+    """Everything is in history: nothing is lost, repeated or reported."""
+    for topic, topics in ("r/a", ["r/a"]), ("w/#", ["w/a", "w/b", "w/c"]):
+        subscriber, gaps = stream_with_disconnects(server, topic, topics, 10000)
+        assert subscriber.received == [str(i) for i in range(10000)] + ["end"]
+        assert not gaps, gaps
+
+
+def test_resume_with_short_history(server):
+    """Something is lost, and every loss is reported."""
+    subscriber, gaps = stream_with_disconnects(server, "g/a", ["g/a"], 10000)
+    numbers = [int(i) for i in subscriber.received[:-1]]
+    holes = [i for i in range(1, len(numbers)) if numbers[i] != numbers[i - 1] + 1]
+    assert holes, "test is too slow to lose anything"
+    assert set(holes) <= set(gaps), (holes, gaps)
+
+
+def test_gap_of_a_deleted_topic(server):
+    """small limits: topics are deleted with their history."""
+    subscriber = Resuming("del/#")
+    subscriber.connect(server)
+    subscriber.position = subscriber.joined
+    subscriber.disconnect()
+    for i in range(30):
+        publisher = server.client(f"PUB del/{i}")
+        publisher.send(f"SEND del/{i} v", "SYNC x")
+        publisher.expect("+OK x")
+        publisher.close()
+    time.sleep(0.2)
+    assert subscriber.connect(server)
+
+
+def test_history_cut_is_a_gap(server):
+    """small limits: history is longer than what one client can get."""
+    subscriber = Resuming("cut")
+    subscriber.connect(server)
+    subscriber.position = subscriber.joined
+    subscriber.disconnect()
+    publisher = server.client("PUB cut")
+    publisher.send(*[f"SEND cut {i:0900}" for i in range(300)], "SYNC x")
+    publisher.expect("+OK x")
+    assert subscriber.connect(server)
+    first = int(subscriber.read())
+    for i in range(first + 1, 300):
+        assert int(subscriber.read()) == i
+
+
+def test_resume_after_restart(server):
+    saved = Saved(server, 100)
+    subscriber = Resuming("restart")
+    subscriber.connect(saved.server)
+    subscriber.position = subscriber.joined
+    for turn in range(3):
+        saved.publish("restart", range(10))
+        for i in range(5):
+            assert subscriber.read() == str(i)
+        saved.terminate()
+        saved.start()
+        assert not subscriber.connect(saved.server), "clean exit, nothing is missing"
+        for i in range(5, 10):
+            assert subscriber.read() == str(i)
+
+    # these are not in history anymore
+    position = subscriber.position
+    saved.publish("restart", range(150))
+    saved.terminate()
+    saved.start()
+    late = Resuming("restart")
+    late.position = position
+    assert late.connect(saved.server)
+    assert late.read() == "50"
+
+    # it cannot know what was lost, and numbers must not be used again
+    subscriber.connect(saved.server)
+    while subscriber.read() != "149":
+        pass
+    before = subscriber.position
+    saved.crash()
+    saved.start()
+    assert subscriber.connect(saved.server)
+    saved.publish("restart", ["new"])
+    subscriber.read()
+    assert subscriber.position > before + 2**20, "numbers of lost messages can be repeated"
+    saved.terminate()
+
+
+def test_unknown_position(server):
+    """From another server, or the clock went back."""
+    subscriber = Resuming("future")
+    subscriber.position = 9 * 10**18
+    assert subscriber.connect(server)
+    subscriber.disconnect()
+    subscriber.position = 5
+    assert subscriber.connect(server)
+
+
+def test_acknowledged_is_saved(server):
+    """SIGTERM during a stream: everything with an answer is on disk."""
+    saved = Saved(server, 100000)
+    total = 0
+    for _ in range(4):
+        publisher = saved.server.client("PUB ack")
+        acknowledged = total
+
+        def publish():
+            nonlocal acknowledged
+            number = total
+            try:
+                while True:
+                    publisher.send(*[f"SEND ack {number + i}" for i in range(20)], f"SYNC {number}")
+                    if publisher.line() != f"+OK {number}":
+                        return
+                    number += 20
+                    acknowledged = number
+                    time.sleep(0.001)  # all turns together must fit into history
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=publish)
+        thread.start()
+        time.sleep(0.3)
+        saved.terminate()
+        thread.join()
+        saved.start()
+        reader = saved.server.client("SUB ack")
+        reader.send("SYNC end")
+        numbers = []
+        while (line := reader.line()) != "+OK end":
+            numbers.append(int(line.split()[2]))
+        assert numbers == list(range(len(numbers))), (len(numbers), numbers[:1], acknowledged)
+        assert len(numbers) >= acknowledged > total, (len(numbers), acknowledged)
+        total = len(numbers)
+    saved.terminate()
 
 
 # --- load and connections ---
@@ -682,7 +1246,7 @@ def test_slow_subscriber_is_dropped(server):
 
 
 def test_many_drops_in_one_broadcast(server):
-    """small_limits build: some subscribers of the same topic are dropped."""
+    """small limits: some subscribers of the same topic are dropped."""
     subscribers = [server.client("SUB drop") for _ in range(12)]
     slow = {0, 3, 4, 10, 11}
     publisher = server.client("PUB drop")
@@ -753,7 +1317,7 @@ def test_busy_topic_does_not_delay_others(server):
 
 def test_reset_connections(server):
     publisher = server.client("PUB reset")
-    before = server.fd_count()
+    before = settled_fd_count(server)
     for _ in range(5):
         for subscriber in [server.client("SUB reset") for _ in range(6)]:
             publisher.send("SEND reset a")
@@ -833,7 +1397,7 @@ def test_nobody_reads_the_log(server):
 
 
 def test_capacity(server):
-    """tiny_poll build with 2 workers: 3 clients for each of them."""
+    """small limit with 2 workers: 3 clients for each of them."""
 
     def try_client():
         try:
@@ -871,7 +1435,7 @@ def test_no_descriptors_left(server):
 
 def test_one_worker_fails(server):
     """3 workers: only the clients of the failed one are disconnected."""
-    before = server.fd_count()
+    before = settled_fd_count(server)
     for _ in range(8):
         clients = [server.client("SUB all") for _ in range(9)]
         victim = clients[0]
@@ -969,6 +1533,9 @@ BASIC = [
     test_same_order_for_everybody,
     test_subscribed_after_the_answer,
     test_lines_of_every_size,
+    test_sync,
+    test_sequence_commands,
+    test_numbers_change_length,
 ]
 MORE = [
     test_wildcards_against_model,
@@ -980,15 +1547,35 @@ MORE = [
     test_idle_uses_no_cpu,
     test_many_wildcards_leave_together,
     test_nobody_reads_the_log,
+    test_resume_without_history,
     test_alive,
 ]
 LOAD = [test_many_publishers, test_many_to_many]
 SMALL_LIMITS = [
     test_unused_topics_are_deleted,
     test_long_history_is_cut,
+    test_gap_of_a_deleted_topic,
+    test_history_cut_is_a_gap,
     test_many_drops_in_one_broadcast,
 ]
+STORAGE = [
+    test_history_after_restart,
+    test_last_messages_before_exit,
+    test_smaller_history_after_restart,
+    test_history_after_crash,
+    test_resume_after_restart,
+    test_acknowledged_is_saved,
+]
+STORAGE_FILES = [test_damaged_files, test_directory_errors, test_saving_uses_no_idle_cpu]
+SNAPSHOTS = [test_snapshots, test_snapshot_with_new_topics]
 FAULTS = [test_one_worker_fails, test_all_workers_fail, test_worker_fails_under_load]
+
+FULL_HISTORY = [test_join_with_full_history, test_resume_a_stream, test_unknown_position]
+
+# server is faster than what python can read, nobody should be dropped in the
+# tests that wait for every message
+PATIENT = "--client-buffer 100000000"
+SMALL_LOG = "--log-size 20000"
 
 # build, server options, tests, descriptor limit of the server
 SCENARIOS = [
@@ -997,7 +1584,7 @@ SCENARIOS = [
     ("asan", "--workers 4", BASIC, None),
     ("asan", "--workers 4", MORE, None),
     ("tsan", "--workers 4", BASIC[7:] + MORE[:2] + [test_reset_connections], None),
-    ("tiny_poll", "--workers 2", [test_capacity], None),
+    ("asan", "--workers 2 --max-clients 3", [test_capacity], None),
     ("asan", "--no-workers", [test_no_descriptors_left], 24),
     ("asan", "--workers 2", [test_no_descriptors_left], 24),
     ("asan", "--history 3", [test_last_three_messages, test_join_with_short_history], None),
@@ -1007,28 +1594,48 @@ SCENARIOS = [
         [test_last_three_messages, test_join_with_short_history],
         None,
     ),
-    ("asan", "--history 100000", [test_join_with_full_history], None),
-    ("tsan", "--workers 4 --history 100000", [test_join_with_full_history], None),
-    ("small_limits", "--workers 2 --history 1000", SMALL_LIMITS, None),
+    ("asan", "--history 100000", FULL_HISTORY, None),
+    ("tsan", "--workers 4 --history 100000", FULL_HISTORY, None),
+    ("asan", "--history 60", [test_resume_with_short_history], None),
+    ("asan", "--workers 3 --history 60", [test_resume_with_short_history], None),
+    (
+        "asan",
+        "--workers 2 --history 1000 --idle-topics 5 --client-buffer 100000",
+        SMALL_LIMITS,
+        None,
+    ),
     ("faults", "--workers 3", FAULTS, None),
     ("faults_tsan", "--workers 3 --history 3", [test_all_workers_fail], None),
     ("failing_restart", "--workers 3", [test_all_workers_fail, test_idle_uses_no_cpu], None),
     ("asan", "--no-workers", [test_slow_subscriber_is_dropped], None),
     ("asan", "--workers 3", [test_slow_subscriber_is_dropped], None),
-    ("patient", "--no-workers", LOAD, None),
-    ("patient", "--workers 3", LOAD + [test_busy_topic_does_not_delay_others], None),
+    ("asan", f"--no-workers {PATIENT}", LOAD, None),
+    ("asan", f"--workers 3 {PATIENT}", LOAD + [test_busy_topic_does_not_delay_others], None),
     (
-        "small_mailbox",
-        "--workers 3",
+        "asan",
+        "--workers 3 --mailbox-size 2048",
         [test_slow_subscriber_is_dropped, test_same_order_for_everybody],
         None,
     ),
-    ("patient_small_mailbox", "--workers 3", LOAD, None),
+    ("asan", f"--workers 3 --mailbox-size 2048 {PATIENT}", LOAD, None),
     ("tsan", "--workers 4", [test_many_to_many], None),
     # a quarter of the sends fail with ENOBUFS, nothing can be lost or repeated
-    ("no_memory", "--no-workers", BASIC + LOAD + [test_idle_uses_no_cpu], None),
-    ("no_memory", "--workers 3", BASIC + LOAD + [test_idle_uses_no_cpu], None),
+    ("no_memory", f"--no-workers {PATIENT}", BASIC + LOAD + [test_idle_uses_no_cpu], None),
+    ("no_memory", f"--workers 3 {PATIENT}", BASIC + LOAD + [test_idle_uses_no_cpu], None),
+    ("asan", "--no-workers", STORAGE, None),
+    ("asan", "--workers 3", STORAGE + STORAGE_FILES, None),
+    ("tsan", "--workers 3", STORAGE, None),
+    ("asan", f"--no-workers {SMALL_LOG}", SNAPSHOTS + [test_disk_fails_for_a_while], None),
+    ("asan", f"--workers 3 {SMALL_LOG}", SNAPSHOTS + [test_history_after_crash], None),
+    ("tsan", f"--workers 3 {SMALL_LOG}", SNAPSHOTS, None),
+    ("asan", "--workers 2 --log-size 2000 --idle-topics 5", [test_unused_topics_after_restart], None),
+    ("asan", "--workers 2 --disk-buffer 3000", [test_slow_disk], None),
 ]
+
+
+def is_slow(scenario):
+    build, _, tests, _ = scenario
+    return build == "no_memory" or any(t in STORAGE + SNAPSHOTS + FAULTS for t in tests)
 
 
 def compile_binary(name, flags, sources):
@@ -1040,6 +1647,7 @@ def compile_binary(name, flags, sources):
 def run_scenario(number, build, options, tests, fd_limit):
     title = f"{build} {options}" + (f" ulimit={fd_limit}" if fd_limit else "")
     results = []
+    began = time.time()
     server = Server(f"{OUT}/{build}", options.split(), FIRST_PORT + number, fd_limit)
     for test in tests:
         try:
@@ -1047,10 +1655,15 @@ def run_scenario(number, build, options, tests, fd_limit):
             results.append((test.__name__, None))
         except Exception as error:
             results.append((test.__name__, f"{type(error).__name__}: {str(error)[:500]}"))
+        # a failed test must not leave its server to the next one
+        while Saved.running:
+            process = Saved.running.pop().process
+            process.kill()
+            process.wait()
     problem = server.stop()
     if problem:
         results.append(("server", problem))
-    return title, results
+    return f"{title}  {time.time() - began:.1f}s", results
 
 
 def main():
@@ -1062,15 +1675,18 @@ def main():
     # it includes network.c to reach the server from the same process
     others = [s for s in sources if os.path.basename(s) not in ("main.c", "network.c")]
     shutdown = [f"{ROOT}/tests/shutdown.c", *others]
-    compilers.append(compile_binary("shutdown", ASAN + ["-DPOLL_SIZE=4"], shutdown))
+    compilers.append(compile_binary("shutdown", ASAN, shutdown))
     if any([compiler.wait() for compiler in compilers]):
         sys.exit("build failed")
 
     failures = passed = 0
-    # more at the same time makes the timing tests unreliable
-    with ProcessPoolExecutor(max_workers=4) as pool:
+    # most of the time is waiting. the ones that wait more start first, so nothing
+    # long is left alone at the end.
+    with ProcessPoolExecutor(max_workers=7) as pool:
         futures = []
-        for number, (build, options, tests, fd_limit) in enumerate(SCENARIOS):
+        # number is also the port, so it does not depend on the order
+        ordered = sorted(enumerate(SCENARIOS), key=lambda item: not is_slow(item[1]))
+        for number, (build, options, tests, fd_limit) in ordered:
             title = f"{build} {options}"
             chosen = [t for t in tests if word in t.__name__ or word in title]
             if chosen:

@@ -5,22 +5,9 @@
 #include <stdint.h>
 #include <poll.h>
 
+#include "config.h"
 #include "subscribers.h"
 #include "topic.h"
-
-#ifndef POLL_SIZE
-#define POLL_SIZE 1024
-#endif
-
-// used when --workers is given without a number
-#ifndef DEFAULT_WORKERS
-#define DEFAULT_WORKERS 4
-#endif
-
-// a client that falls behind more than this gets disconnected
-#ifndef CLIENT_OUT_MAX
-#define CLIENT_OUT_MAX (8u * 1024 * 1024)
-#endif
 
 typedef struct {
     Topic *topic;
@@ -72,6 +59,9 @@ typedef struct {
     // how much to read at once, see finish_input
     size_t read_size;
 
+    // wants "MSG <sequence> <topic> <data>"
+    int is_numbered;
+
     // not read until the mailboxes have space again
     int is_paused;
 
@@ -82,8 +72,9 @@ typedef struct {
 } Client;
 
 typedef struct {
-    Client clients[POLL_SIZE];
-    struct pollfd fds[POLL_SIZE];
+    // both have max_clients + 1 entries, the first one is not a client
+    Client *clients;
+    struct pollfd *fds;
 
     uint32_t count;
     uint32_t paused_count;
@@ -99,12 +90,20 @@ typedef struct {
     // what is read from the client that is handled now. there is only one, so
     // it can be much bigger than the buffers of the clients.
     char *input;
+    // what they publish is collected here
+    char *output;
     size_t input_start;
     size_t input_len;
     // did the last read fill all the space, and how many publishes and answers
     // came from it
     int input_was_full;
     uint32_t input_actions;
+
+    // lines of the current broadcast with sequence numbers. length is 0 until
+    // somebody needs it.
+    char *numbered;
+    size_t numbered_len;
+    size_t numbered_capacity;
 
     // place of a descriptor in the arrays above, 0 if it is not there. only
     // clients are here, the first poll entry is not a client.
@@ -119,18 +118,14 @@ typedef struct {
 
 typedef struct {
     int server_fd;
-    int use_workers;
-    uint32_t worker_count;
-
-    // messages kept per topic for new subscribers, 0 disables it
-    uint32_t history;
-    int master_fd;
+    Config config;
 
     Connection *conn;
 } Server;
 
-Server make_server(void);
-int server_las(Server *srv, uint16_t port);
+// copies the config. server_fd is -1 on error.
+Server make_server(const Config *config);
+int server_las(Server *srv);
 void server_close(Server *srv);
 
 #endif

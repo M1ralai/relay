@@ -1,20 +1,97 @@
 # relay
 
-C ve unix syscall'ları ile yazılmış, topic tabanlı basit bir pub/sub sunucusu. Komutlar ve protokol: [docs/start.md](docs/start.md).
+C ve unix syscall'ları ile yazılmış, topic tabanlı basit bir pub/sub sunucusu ve istemcisi. Go paketi aynı C kodunun üstünde ince bir sarmalayıcı. Komutlar ve protokol: [docs/start.md](docs/start.md).
+
+## Go
+
+```
+go get github.com/M1ralai/relay
+```
+
+```go
+client := relay.New(relay.Config{Addr: "localhost:8080"})
+
+pub, err := client.Pub("ev/nem")
+err = pub.Send([]byte("55"))
+
+sub, err := client.Sub("ev/#")
+for message := range sub.Messages() {
+	fmt.Println(message.Topic, message)
+}
+```
+
+`Publisher` bir `io.Writer`, `Subscriber` bir `io.Reader`; her satır bir mesaj:
+
+```go
+fmt.Fprintln(pub, "56")
+json.NewEncoder(pub).Encode(olcum)
+io.Copy(os.Stdout, sub)
+```
+
+Sunucu da Go'dan başlatılabiliyor:
+
+```go
+err := relay.Serve(relay.ServerConfig{Port: 8080, History: 100, Data: "relay-data"})
+```
+
+- cgo kullanıyor, derlemek için C derleyicisi gerekir. macOS ve Linux'ta çalışıyor, Windows'ta çalışmıyor.
+- Mesajın içinde `\n` olamaz, çünkü protokol satır tabanlı. İkili veri için base64 gibi bir kodlama gerekir.
+- Her `Pub` ve `Sub` ayrı bir bağlantı.
+- Bir süreçte tek sunucu çalışabilir ve durdurulup yeniden başlatılamaz.
+
+## Teslim garantisi
+
+Bağlantı kopunca iki taraf da kendiliğinden yeniden bağlanıyor.
+
+- **Yayıncı** onaylanmayan mesajları tekrar gönderiyor (en az bir kez). Yalnızca onayı kaybolan mesaj iki kez gelebilir. `QoS: relay.AtMostOnce` ile tekrar kapatılır.
+- **Abone** son aldığı mesajdan devam ediyor. Program yeniden başlayınca da devam etmek için `message.Sequence` değerini saklayıp `client.SubFrom(topic, sequence)` kullanın.
+- **Kayıp gizlenmiyor.** Araya giren mesajlar history'de kalmadıysa sonraki mesajın `Gap` alanı `true` oluyor. Emin olunamayan durumlarda da `true` olur, örneğin sunucu çöktükten sonra.
+- Onay, mesajın sunucunun belleğinde olduğunu söyler, diske yazıldığını değil. Sunucu çökerse onaylanmış son birkaç milisaniye kaybolabilir.
+- `--history 0` iken abone kaçırdığını geri alamaz.
 
 ```
 make            sanitizer'lı debug derlemesi, bin/relay
 make release    bin/relay-release
-make test       testler, python3 gerekir
+make test       sunucu testleri, python3 gerekir
+make go-test    Go paketinin testleri
 make bench      benchmark, yaklaşık 3 dakika
 ```
 
+## Ayarlar
+
+Bütün ayarlar tek bir yapıda: [config.h](include/config.h). Her alan aynı zamanda bir komut satırı seçeneği, `ServerConfig` de aynı alanları kullanıyor. Yeniden derlemek gerekmiyor. Liste ve varsayılanlar için geçersiz bir seçenek vermek yeterli: `bin/relay --help`.
+
 ## Son değişiklikler
 
+- **Teslim garantisi, istemci ve Go paketi.** Ayrıntılar yukarıda.
+- **Ayarlar `Config` yapısında.** Derleme zamanı `#define`'larının yerini aldı.
+- **History diske kaydedilebiliyor.** `--history N --data klasör` ile sunucu yeniden başlayınca son mesajlar geri geliyor. Ayrıntılar aşağıda.
 - **Yayınlar master'dan geçmiyor.** Worker'lar blokları [mailbox](src/mailbox.c) üzerinden birbirine doğrudan veriyor. Master yalnızca bağlantı kabul ediyor, dağıtıyor ve çöken worker'ı yeniliyor.
 - **Topic kilidi kısaldı.** Satırlar kilit dışında sayılıyor. Kilit hâlâ tek, bütün worker'lar mesajları aynı sırada görüyor.
 - **Donma düzeltildi.** Bir worker çökünce macOS'ta bütün sunucu kilitlenebiliyordu. Master artık son mesaj olarak `WORKER_STOP` gönderiyor.
 - **Benchmark yenilendi.** Senaryolar publisher, subscriber ve topic sayılarıyla tanımlı. Her biri worker'sız ve 1, 2, 4, 8 worker ile ölçülüyor.
+
+## Kalıcılık
+
+Yayınlar bir tampona ekleniyor, diske [ayrı bir thread](src/storage.c) yazıyor. Yayın yolu diski beklemiyor. Log büyüyünce bellekteki history'den bir snapshot alınıyor ve eski dosyalar siliniyor, yani disk kullanımı history'nin boyutuna bağlı.
+
+| Durum | Kaybolabilecek olan |
+|---|---|
+| `SIGTERM`, ctrl-c | Hiçbir şey |
+| Sunucu çökmesi | Son birkaç milisaniye |
+| Elektrik kesintisi | Yaklaşık son bir saniye |
+| Disk dolu ya da yavaş | Yayın sürüyor, disk bir sonraki snapshot'ta belleğe yetişiyor |
+
+`--history 1000` ile, diske kaydetmenin throughput'a etkisi (M msg/s, 3 tekrarın medyanı):
+
+| Pub | Sub | Topic | Worker'sız, bellek | Worker'sız, disk | 4 worker, bellek | 4 worker, disk |
+|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 10 | 1 | 50.07 ±23% | 47.08 ±3% | 31.53 ±3% | 30.29 ±3% |
+| 10 | 100 | 10 | 40.96 ±6% | 37.18 ±2% | 38.37 ±3% | 37.28 ±2% |
+| 10 | 100 | 100 | 1.17 ±6% | 1.20 ±2% | 0.91 ±2% | 0.87 ±2% |
+| 10 | 10 | 10 | 12.53 ±0% | 10.86 ±3% | 11.70 ±2% | 9.71 ±2% |
+
+En belirgin maliyet, az aboneli ve çok yayınlı son satırda: %13–17. Elektrik kesintisi denenmedi.
 
 ## Benchmark
 
@@ -45,7 +122,7 @@ Topic'ler istemcilere eşit dağıtılıyor. Birden çok topic'i olan publisher 
 
 - Üreteç aynı makinede 4 thread'e kadar kullanıyor ve çekirdekleri sunucuyla paylaşıyor. Çok worker'lı sonuçlar sunucunun tek başına yapabileceğinden düşük.
 - Bazı hücreler gürültülü, küçük farklar anlamlı değil.
-- Bu benchmark gecikmeyi ölçmüyor. Linux'ta ve gerçek ağda ölçüm yapılmadı.
+- Bu benchmark gecikmeyi ölçmüyor. Testler Linux'ta da geçiyor, ama hız orada ve gerçek ağda ölçülmedi.
 
 Darboğazların ayrıntılı analizi: [docs/worker-olceklenme-raporu.md](docs/worker-olceklenme-raporu.md). Oradaki sayılar başka bir üreteçle ölçüldü, bu tabloyla doğrudan karşılaştırılmamalı.
 
@@ -53,7 +130,13 @@ Darboğazların ayrıntılı analizi: [docs/worker-olceklenme-raporu.md](docs/wo
 
 Henüz karar verilmedi. Seçenekler:
 
+- **`--bind` ve `AUTH`.** Sunucu bütün ağ arayüzlerini dinliyor ve kimlik doğrulama yok, güvenilmeyen bir ağa açılmamalı.
+- **Diske yazılınca onay.** Onayın diski beklemesi, isteyen yayıncı için.
 - **Topic değişen yükü hızlandırmak.** Farklı topic'lerin mesajlarını da tek blokta taşımak. En yavaş senaryoları hedefliyor.
 - **Linux'ta ve ayrı bir üreteç makinesiyle ölçmek.** Worker'ların ölçeklenmemesi koddan mı, macOS loopback'inden ve paylaşılan çekirdeklerden mi geliyor, bunu ayırır.
 - **Varsayılan worker sayısını düşürmek.** `--workers` sayısız verilince 4 worker açılıyor, bu makinede 1 veya 2 daha iyi.
 - **Bağlantıları trafiğe göre dağıtmak.** Bugün yalnızca bağlantı sayısına bakılıyor.
+
+## Lisans
+
+[MIT](LICENSE)

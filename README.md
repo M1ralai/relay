@@ -5,6 +5,8 @@
 C ve unix syscall'ları ile yazılmış, topic tabanlı basit bir pub/sub sunucusu ve istemcisi. Go paketi aynı C kodunun üstünde ince bir sarmalayıcı. Komutlar ve protokol: [docs/start.md](docs/start.md).
 
 > **Bu bir öğrenme projesi.** Bir broker'ın içeride nasıl çalıştığını anlamak için yazıldı. Kimlik doğrulama ve şifreleme yok, sunucu bütün ağ arayüzlerini dinliyor. Üretimde [NATS](https://nats.io), IoT için [Mosquitto](https://mosquitto.org) kullanın.
+>
+> İlk sürümü elle yazdım. Worker'lar, teslim garantisi, disk kaydı, istemci, Go paketi ve Windows desteği büyük ölçüde yapay zekâ yardımıyla eklendi.
 
 ## Go
 

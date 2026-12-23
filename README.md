@@ -1,5 +1,7 @@
 # relay
 
+[![ci](https://github.com/M1ralai/relay/actions/workflows/ci.yml/badge.svg)](https://github.com/M1ralai/relay/actions/workflows/ci.yml)
+
 C ve unix syscall'ları ile yazılmış, topic tabanlı basit bir pub/sub sunucusu ve istemcisi. Go paketi aynı C kodunun üstünde ince bir sarmalayıcı. Komutlar ve protokol: [docs/start.md](docs/start.md).
 
 ## Go
@@ -34,10 +36,19 @@ Sunucu da Go'dan başlatılabiliyor:
 err := relay.Serve(relay.ServerConfig{Port: 8080, History: 100, Data: "relay-data"})
 ```
 
-- cgo kullanıyor, derlemek için C derleyicisi gerekir. macOS ve Linux'ta çalışıyor, Windows'ta çalışmıyor.
+- cgo kullanıyor, derlemek için C derleyicisi gerekir. Linux, macOS ve Windows'ta çalışıyor, Windows için aşağıya bakın.
 - Mesajın içinde `\n` olamaz, çünkü protokol satır tabanlı. İkili veri için base64 gibi bir kodlama gerekir.
 - Her `Pub` ve `Sub` ayrı bir bağlantı.
 - Bir süreçte tek sunucu çalışabilir ve durdurulup yeniden başlatılamaz.
+
+## Windows
+
+Windows 10 (2004) ya da sonrası ve [MinGW-w64](https://www.mingw-w64.org) gerekir, MSVC ile derlenmiyor. Unix'ten farkları [platform.h](include/platform.h) içinde toplandı. Bilinen farklar:
+
+- Bağlantılar `WSAPoll` ile bekleniyor. epoll ve kqueue'dan farklı olarak her seferinde bütün bağlantılara bakıyor, çok sayıda boş bağlantıda daha yavaş olur. Hız ölçülmedi.
+- Sunucunun stderr'i bir pipe ise ve kimse okumuyorsa, pipe dolunca sunucu bekler. Unix'te log satırı atılır.
+- `ctrl-c`, `ctrl-break` ve pencereyi kapatmak history'yi kaydeder. Görev yöneticisinden sonlandırmak çökme gibidir.
+- `make bench` çalışmıyor, testler sanitizer'sız.
 
 ## Teslim garantisi
 
@@ -61,8 +72,13 @@ make bench      benchmark, yaklaşık 3 dakika
 
 Bütün ayarlar tek bir yapıda: [config.h](include/config.h). Her alan aynı zamanda bir komut satırı seçeneği, `ServerConfig` de aynı alanları kullanıyor. Yeniden derlemek gerekmiyor. Liste ve varsayılanlar için geçersiz bir seçenek vermek yeterli: `bin/relay --help`.
 
+## CI
+
+Her push'ta [GitHub Actions](.github/workflows/ci.yml) sunucu ve Go testlerini Linux, macOS ve Windows'ta çalıştırıyor. `v*` etiketi atılınca, testler geçerse derlenmiş sunucularla bir GitHub Release oluşuyor.
+
 ## Son değişiklikler
 
+- **Windows desteği ve CI.** Ayrıntılar yukarıda.
 - **Teslim garantisi, istemci ve Go paketi.** Ayrıntılar yukarıda.
 - **Ayarlar `Config` yapısında.** Derleme zamanı `#define`'larının yerini aldı.
 - **History diske kaydedilebiliyor.** `--history N --data klasör` ile sunucu yeniden başlayınca son mesajlar geri geliyor. Ayrıntılar aşağıda.

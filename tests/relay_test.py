@@ -69,7 +69,7 @@ class Client:
     def expect(self, *lines):
         for expected in lines:
             got = self.line()
-            assert got == expected, f"expected {expected!r}, got {got!r}"
+            assert got == expected, f"expected {expected[:150]!r}, got {got[:150]!r}"
 
     def expect_ok(self, count=1):
         for _ in range(count):
@@ -214,10 +214,15 @@ def settled_fd_count(server):
     return count
 
 
+# mutexes of mingw open a handle when two threads want them for the first time,
+# and keep it. test_handles_do_not_grow shows that these are not leaks.
+EXTRA_HANDLES = 8 if WINDOWS else 0
+
+
 def wait_for_fds(server, expected):
     for _ in range(40):
         count = server.fd_count()
-        if count == expected:
+        if expected <= count <= expected + EXTRA_HANDLES:
             return
         time.sleep(0.05)
     raise AssertionError(f"expected {expected} descriptors, got {count}")
@@ -1260,6 +1265,8 @@ def test_slow_subscriber_is_dropped(server):
 
     run_threads([publish, read])
     wait_for_fds(server, before)  # publisher came, slow one is gone
+    # one handle is not enough to notice it on windows
+    assert not WINDOWS or slow.is_closed()
     slow.close()
     server.check_alive()
 
@@ -1270,17 +1277,23 @@ def test_many_drops_in_one_broadcast(server):
     slow = {0, 3, 4, 10, 11}
     publisher = server.client("PUB drop")
     padding = "z" * 900
+    good = [k for k in range(12) if k not in slow]
+    received = dict.fromkeys(good, 0)
 
     def publish():
         for i in range(6000):
             publisher.send(f"SEND drop {i} {padding}")
-            if i % 10 == 0:
-                time.sleep(0.002)
+            # good ones are never behind more than what the server keeps
+            deadline = time.time() + TIMEOUT
+            while i - min(received.values()) > 50 and time.time() < deadline:
+                time.sleep(0.001)
 
     def read(k):
-        subscribers[k].expect(*[f"MSG drop {i} {padding}" for i in range(6000)])
+        for i in range(6000):
+            subscribers[k].expect(f"MSG drop {i} {padding}")
+            received[k] = i + 1
 
-    run_threads([publish] + [lambda k=k: read(k) for k in range(12) if k not in slow])
+    run_threads([publish] + [lambda k=k: read(k) for k in good])
     assert all(subscribers[k].is_closed() for k in slow)
     server.check_alive()
 
@@ -1484,6 +1497,26 @@ def test_one_worker_fails(server):
     wait_for_fds(server, before)
 
 
+def test_handles_do_not_grow(server):
+    """The same thing again and again, only the first ones can open something."""
+
+    def round():
+        for _ in range(4):
+            clients = [server.client("SUB again") for _ in range(20)]
+            server.client("SUB kill")
+            server.client("PUB kill").send("SEND kill KILLME")
+            time.sleep(0.15)
+            for client in clients:
+                client.close(reset=True)
+        time.sleep(0.2)
+        return settled_fd_count(server)
+
+    round()
+    counts = [round() for _ in range(4)]
+    # one leak in every restart is 12 between the first and the last
+    assert counts[-1] - counts[0] <= 3, counts
+
+
 def test_all_workers_fail(server):
     for _ in range(5):
         clients = [server.client("SUB everybody") for _ in range(6)]
@@ -1587,7 +1620,7 @@ STORAGE = [
 ]
 STORAGE_FILES = [test_damaged_files, test_directory_errors, test_saving_uses_no_idle_cpu]
 SNAPSHOTS = [test_snapshots, test_snapshot_with_new_topics]
-FAULTS = [test_one_worker_fails, test_all_workers_fail, test_worker_fails_under_load]
+FAULTS = [test_one_worker_fails, test_handles_do_not_grow, test_all_workers_fail, test_worker_fails_under_load]
 
 FULL_HISTORY = [test_join_with_full_history, test_resume_a_stream, test_unknown_position]
 

@@ -1,16 +1,25 @@
+ifeq ($(OS),Windows_NT)
+# needs mingw-w64 and a sh, like the one of git. gcc has no sanitizers there.
+CC := gcc
+SANFLAGS :=
+STD := -std=gnu99 -D_WIN32_WINNT=0x0A00 -D__USE_MINGW_ANSI_STDIO=1
+LIBS := -static -lws2_32
+else
 CC := clang
-
 SANFLAGS := -fsanitize=address,undefined
+STD := -std=c99
+LIBS :=
+endif
 
 CCFLAGS := -Iinclude -MMD -MP -Werror -Wextra -Wall \
-           -Wpedantic -Wconversion -std=c99 -g -O0 \
+           -Wpedantic -Wconversion $(STD) -g -O0 \
            $(SANFLAGS) -fno-omit-frame-pointer -pthread
 
 LDFLAGS := $(SANFLAGS) -pthread
 
 # no sanitizers, use this one for benchmarks
 RELEASEFLAGS := -Iinclude -MMD -MP -Werror -Wextra -Wall \
-                -Wpedantic -Wconversion -std=c99 -O2 -pthread
+                -Wpedantic -Wconversion $(STD) -O2 -pthread
 
 # extra defines for both builds, normal settings are options (see config.h).
 # objects do not track this, so clean first:
@@ -27,7 +36,7 @@ RELEASEOBJ := $(patsubst $(SRCDIR)/%.c,$(LIBDIR)/release/%.o,$(SRC))
 
 $(BINDIR)/relay: $(OBJ)
 	mkdir -p $(BINDIR)
-	$(CC) $(LDFLAGS) $^ -o $@
+	$(CC) $(LDFLAGS) $^ -o $@ $(LIBS)
 
 $(LIBDIR)/%.o: $(SRCDIR)/%.c
 	mkdir -p $(LIBDIR)
@@ -38,7 +47,7 @@ release: $(BINDIR)/relay-release
 
 $(BINDIR)/relay-release: $(RELEASEOBJ)
 	mkdir -p $(BINDIR)
-	$(CC) -pthread $^ -o $@
+	$(CC) -pthread $^ -o $@ $(LIBS)
 
 $(LIBDIR)/release/%.o: $(SRCDIR)/%.c
 	mkdir -p $(LIBDIR)/release

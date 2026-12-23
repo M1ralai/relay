@@ -7,6 +7,7 @@
 #endif
 
 #include "src/config.c"
+#include "src/platform.c"
 #include "src/event.c"
 #include "src/subscribers.c"
 

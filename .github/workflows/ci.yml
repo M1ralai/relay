@@ -1,0 +1,94 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a new push makes the old run useless, except for releases
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  server:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python tests/relay_test.py
+      - name: logs of the servers
+        if: failure()
+        run: tail -n 15 lib/test/*.log | cut -c1-300 | tail -n 400
+
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # the oldest one is what go.mod promises
+        go: ["1.23.x", stable]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          # nothing to download, and go does not see changes under src
+          cache: false
+      - run: go vet .
+      - run: go test -race -count=1 -timeout 120s -v .
+
+  binaries:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: relay-linux-amd64 }
+          - { os: ubuntu-24.04-arm, name: relay-linux-arm64 }
+          - { os: macos-latest, name: relay-macos-arm64 }
+          - { os: windows-latest, name: relay-windows-amd64.exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: make release
+      - run: mkdir dist && cp bin/relay-release* "dist/${{ matrix.name }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  # only for tags, and only if everything above is fine
+  release:
+    if: github.ref_type == 'tag'
+    needs: [server, go, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

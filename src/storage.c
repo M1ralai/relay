@@ -4,19 +4,16 @@
 
 #include "storage.h"
 #include "log.h"
+#include "platform.h"
 #include "topic.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #define CHUNK_SIZE (1024u * 1024)
 #define RECORD_MAX (16u * 1024 * 1024)
@@ -204,18 +201,9 @@ static File parse_name(const char *name) {
     return file;
 }
 
-static int sync_file(int fd) {
-#ifdef F_FULLFSYNC
-    // fsync of macos leaves the data in the cache of the disk
-    if (fcntl(fd, F_FULLFSYNC) == 0)
-        return 0;
-#endif
-    return fsync(fd);
-}
-
 static int write_all(int fd, const char *data, size_t length) {
     while (length > 0) {
-        ssize_t written = write(fd, data, length);
+        ssize_t written = file_write(fd, data, length);
 
         if (written < 0 && errno == EINTR)
             continue;
@@ -255,14 +243,14 @@ static int open_log(void) {
     char path[PATH_SIZE];
 
     get_path(path, "log", ++log_number, "");
-    log_fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    log_fd = file_open(path, O_WRONLY | O_CREAT | O_EXCL);
     log_size = 0;
     return log_fd < 0 ? -1 : 0;
 }
 
 static void close_log(void) {
     if (log_fd >= 0)
-        close(log_fd);
+        file_close(log_fd);
     log_fd = -1;
     is_dirty = 0;
 }
@@ -274,25 +262,32 @@ static int sync_log(void) {
         return 0;
 
     is_dirty = 0;
-    return sync_file(log_fd);
+    return file_sync(log_fd);
+}
+
+static void delete_name(const char *name) {
+    char path[PATH_SIZE + 1024];
+
+    snprintf(path, sizeof(path), "%s/%s", directory, name);
+    file_delete(path);
 }
 
 // a snapshot has everything that these had
 static void delete_older_files(uint64_t number) {
-    DIR *opened = opendir(directory);
-    struct dirent *entry;
+    Listing *opened = listing_open(directory);
+    const char *name;
 
     if (opened == NULL)
         return;
 
-    while ((entry = readdir(opened)) != NULL) {
-        File file = parse_name(entry->d_name);
+    while ((name = listing_next(opened)) != NULL) {
+        File file = parse_name(name);
 
         if (file.type != OTHER && file.number < number)
-            unlinkat(directory_fd, entry->d_name, 0);
+            delete_name(name);
     }
 
-    closedir(opened);
+    listing_close(opened);
 }
 
 // --- thread ---
@@ -311,14 +306,17 @@ static void fail(const char *what) {
     retry_at = now_ms() + retry_ms;
     retry_ms = retry_ms * 2 > RETRY_MAX_MS ? RETRY_MAX_MS : retry_ms * 2;
 
+    int is_empty = log_fd >= 0 && log_size == 0;
+
+    close_log();
+
     // do not leave an empty file for every try
-    if (log_fd >= 0 && log_size == 0) {
+    if (is_empty) {
         char path[PATH_SIZE];
 
         get_path(path, "log", log_number, "");
-        unlink(path);
+        file_delete(path);
     }
-    close_log();
 
     pthread_mutex_lock(&lock);
     is_paused = 1;
@@ -394,7 +392,7 @@ static int write_snapshot(int fd, uint64_t last) {
             return -1;
     }
 
-    if (sync_file(fd) < 0) {
+    if (file_sync(fd) < 0) {
         fail("storage: snapshot sync");
         return -1;
     }
@@ -425,7 +423,7 @@ static void take_snapshot(void) {
     get_path(temporary, "snapshot", log_number, ".tmp");
     get_path(path, "snapshot", log_number, "");
 
-    int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = file_open(temporary, O_WRONLY | O_CREAT | O_TRUNC);
 
     if (fd < 0) {
         fail("storage: snapshot");
@@ -434,16 +432,16 @@ static void take_snapshot(void) {
 
     int err = write_snapshot(fd, last);
 
-    close(fd);
+    file_close(fd);
 
     if (err == 0 &&
-        (rename(temporary, path) < 0 || sync_file(directory_fd) < 0)) {
+        (file_rename(temporary, path) < 0 || file_sync(directory_fd) < 0)) {
         fail("storage: snapshot rename");
         err = -1;
     }
 
     if (err < 0) {
-        unlink(temporary);
+        file_delete(temporary);
         return;
     }
 
@@ -492,7 +490,7 @@ static int write_clean(void) {
 
     snprintf(path, sizeof(path), "%s/clean", directory);
 
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC);
 
     if (fd < 0)
         return -1;
@@ -500,10 +498,10 @@ static int write_clean(void) {
     int err = write_all(fd, text, (size_t)length);
 
     if (err == 0)
-        err = sync_file(fd);
-    close(fd);
+        err = file_sync(fd);
+    file_close(fd);
 
-    return err == 0 ? sync_file(directory_fd) : -1;
+    return err == 0 ? file_sync(directory_fd) : -1;
 }
 
 // the last write. publishers are stopped first, so nothing can come after it.
@@ -623,7 +621,7 @@ static void keep_damaged(const char *path) {
     char copy[PATH_SIZE + 16];
 
     snprintf(copy, sizeof(copy), "%s.damaged", path);
-    if (link(path, copy) < 0 && errno != EEXIST)
+    if (file_link(path, copy) < 0 && errno != EEXIST)
         log_errno("storage: damaged file could not be kept");
     log_line("storage: %s is damaged, the rest of it is skipped", path);
 }
@@ -658,7 +656,7 @@ static int load_file(const char *type, uint64_t number) {
 
     get_path(path, type, number, "");
 
-    FILE *file = fopen(path, "rb");
+    FILE *file = file_open_read(path);
 
     if (file == NULL) {
         log_errno(path);
@@ -743,7 +741,7 @@ static int take_clean(TopicState *state) {
 
     snprintf(path, sizeof(path), "%s/clean", directory);
 
-    FILE *file = fopen(path, "r");
+    FILE *file = file_open_read(path);
 
     if (file == NULL)
         return errno == ENOENT ? 0 : -1;
@@ -756,7 +754,7 @@ static int take_clean(TopicState *state) {
     state->forgotten = forgotten;
     fclose(file);
 
-    if (unlink(path) < 0 || sync_file(directory_fd) < 0)
+    if (file_delete(path) < 0 || file_sync(directory_fd) < 0)
         return -1;
 
     return is_valid;
@@ -764,8 +762,8 @@ static int take_clean(TopicState *state) {
 
 // the last snapshot, then the logs after it from old to new
 static int load_directory(void) {
-    DIR *opened = opendir(directory);
-    struct dirent *entry;
+    Listing *opened = listing_open(directory);
+    const char *name;
     uint64_t *logs = NULL;
     size_t count = 0;
     size_t capacity = 0;
@@ -779,13 +777,13 @@ static int load_directory(void) {
         return -1;
     }
 
-    while (errno = 0, (entry = readdir(opened)) != NULL) {
-        File file = parse_name(entry->d_name);
-        size_t length = strlen(entry->d_name);
+    while ((name = listing_next(opened)) != NULL) {
+        File file = parse_name(name);
+        size_t length = strlen(name);
 
-        if (!strncmp(entry->d_name, "snapshot-", 9) && length > 4 &&
-            !strcmp(entry->d_name + length - 4, ".tmp"))
-            unlinkat(directory_fd, entry->d_name, 0);
+        if (!strncmp(name, "snapshot-", 9) && length > 4 &&
+            !strcmp(name + length - 4, ".tmp"))
+            delete_name(name);
 
         if (file.type == OTHER)
             continue;
@@ -836,16 +834,16 @@ done:
         log_errno(directory);
 loaded:
     free(logs);
-    closedir(opened);
+    listing_close(opened);
     return err;
 }
 
 static void close_files(void) {
     close_log();
     if (directory_fd >= 0)
-        close(directory_fd);
+        file_close(directory_fd);
     if (lock_fd >= 0)
-        close(lock_fd);
+        file_close(lock_fd);
     directory_fd = -1;
     lock_fd = -1;
 }
@@ -862,20 +860,20 @@ int storage_open(const Config *given) {
     }
     strcpy(directory, path);
 
-    if (mkdir(directory, 0700) < 0 && errno != EEXIST) {
+    if (directory_create(directory) < 0) {
         log_errno(directory);
         return -1;
     }
 
     snprintf(lock_path, sizeof(lock_path), "%s/lock", directory);
-    directory_fd = open(directory, O_RDONLY | O_CLOEXEC);
-    lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    directory_fd = directory_open(directory);
+    lock_fd = file_open(lock_path, O_RDWR | O_CREAT);
 
     if (directory_fd < 0 || lock_fd < 0) {
         log_errno(directory);
         goto fail;
     }
-    if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+    if (file_lock(lock_fd) < 0) {
         log_errno("storage: directory is used by another server");
         goto fail;
     }
@@ -890,7 +888,7 @@ int storage_open(const Config *given) {
 
     if (load_directory() < 0)
         goto fail;
-    if (open_log() < 0 || sync_file(directory_fd) < 0) {
+    if (open_log() < 0 || file_sync(directory_fd) < 0) {
         log_errno("storage: new log");
         goto fail;
     }

@@ -23,7 +23,9 @@ package relay
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/include
-#cgo LDFLAGS: -pthread
+#cgo !windows LDFLAGS: -pthread
+#cgo windows CFLAGS: -D_WIN32_WINNT=0x0A00 -D__USE_MINGW_ANSI_STDIO=1
+#cgo windows LDFLAGS: -static -lpthread -lws2_32
 #include <stdlib.h>
 #include "client.h"
 #include "network.h"

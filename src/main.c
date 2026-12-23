@@ -9,6 +9,22 @@
 #include <signal.h>
 #include <stdio.h>
 
+#ifdef _WIN32
+
+// ctrl-c, closing the window or shutdown of the system. the process ends when
+// this returns, saves what is waiting for the disk before it.
+static BOOL WINAPI save_before_exit(DWORD event) {
+    (void)event;
+    storage_close();
+    return FALSE;
+}
+
+static int catch_signals(void) {
+    return SetConsoleCtrlHandler(save_before_exit, TRUE) ? 0 : -1;
+}
+
+#else
+
 static sigset_t stop_signals;
 
 // saves what is waiting for the disk, then the signal does what it always does
@@ -42,6 +58,8 @@ static int catch_signals(void) {
     pthread_detach(thread);
     return 0;
 }
+
+#endif
 
 int main(int argc, char **argv) {
     Config config = config_default();

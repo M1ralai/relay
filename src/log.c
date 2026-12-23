@@ -1,12 +1,15 @@
 #include "log.h"
 
+#include "platform.h"
+
 #include <errno.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 // when poll says that a pipe is writable, it has space for at least this much.
 // it is the smallest PIPE_BUF that posix allows.
@@ -18,12 +21,17 @@ static unsigned long dropped = 0;
 
 // returns -1 if it would block
 static int write_locked(const char *line, size_t length) {
+#ifdef _WIN32
+    // there is no way to ask, so here a full pipe stops us
+    return _write(2, line, (unsigned)length) < 0 ? -1 : 0;
+#else
     struct pollfd out = {.fd = STDERR_FILENO, .events = POLLOUT};
 
     if (poll(&out, 1, 0) <= 0 || !(out.revents & POLLOUT))
         return -1;
 
     return write(STDERR_FILENO, line, length) < 0 ? -1 : 0;
+#endif
 }
 
 // length is what snprintf returned, it can be more than what fits

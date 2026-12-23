@@ -5,6 +5,7 @@ runs a list of tests against it. Pass a word to run only matching scenarios or
 tests: python3 tests/relay_test.py wildcard
 """
 
+import ctypes
 import glob
 import os
 import random
@@ -22,12 +23,14 @@ from concurrent.futures import ProcessPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "lib", "test")
-CC = os.environ.get("CC", "clang")
+WINDOWS = os.name == "nt"
+CC = os.environ.get("CC", "gcc" if WINDOWS else "clang")
 FIRST_PORT = 18100
 # for a client, long because the no_memory build is slow on purpose
 TIMEOUT = 30
 
-ASAN = ["-fsanitize=address,undefined"]
+# gcc has no sanitizers on windows, there it is only a normal build
+ASAN = [] if WINDOWS else ["-fsanitize=address,undefined"]
 TSAN = ["-fsanitize=thread"]
 
 BUILDS = {
@@ -118,7 +121,11 @@ class Server:
             command = ["/bin/sh", "-c", f'ulimit -n {fd_limit}; exec "$0" "$@"', *command]
         self.log = open(f"{OUT}/{port}.log", "w+")
         self.process = subprocess.Popen(
-            command, stdout=subprocess.DEVNULL, stderr=stderr or self.log
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr or self.log,
+            # so that terminate is only for this one
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0,
         )
         for _ in range(200):
             try:
@@ -133,12 +140,22 @@ class Server:
 
     def fd_count(self):
         pid = self.process.pid
+        if WINDOWS:
+            count = ctypes.c_ulong()
+            handle = ctypes.c_void_p(int(self.process._handle))
+            assert ctypes.windll.kernel32.GetProcessHandleCount(handle, ctypes.byref(count))
+            return count.value
         if os.path.isdir(f"/proc/{pid}/fd"):
             return len(os.listdir(f"/proc/{pid}/fd"))
         out = subprocess.run(["lsof", "-nP", "-p", str(pid)], capture_output=True, text=True)
         return len(out.stdout.splitlines())
 
     def cpu_seconds(self):
+        if WINDOWS:
+            times = [ctypes.c_ulonglong() for _ in range(4)]
+            handle = ctypes.c_void_p(int(self.process._handle))
+            assert ctypes.windll.kernel32.GetProcessTimes(handle, *map(ctypes.byref, times))
+            return (times[2].value + times[3].value) / 1e7
         out = subprocess.run(
             ["ps", "-o", "time=", "-p", str(self.process.pid)], capture_output=True, text=True
         )
@@ -572,12 +589,13 @@ class Saved:
     def terminate(self):
         """Clean exit, everything must be on disk."""
         process = self.server.process
-        process.send_signal(signal.SIGTERM)
+        process.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGTERM)
         code = process.wait(20)
         self.server.log.seek(0)
         log = self.server.log.read()
         self.server.log.close()
-        assert code == -signal.SIGTERM, f"exited with {code}\n{log[-3000:]}"
+        # the one for windows is STATUS_CONTROL_C_EXIT
+        assert code == (0xC000013A if WINDOWS else -signal.SIGTERM), f"exited with {code}\n{log[-3000:]}"
         assert "Sanitizer" not in log and "runtime error" not in log, log[-3000:]
         return log
 
@@ -829,7 +847,8 @@ def test_directory_errors(server):
 
     fails("--history", "3", "--data", saved.path, text="used by another server")
     fails("--history", "3", "--data", f"{saved.path}/no/such", text="No such file")
-    fails("--history", "3", "--data", saved.given.binary, text="Not a directory")
+    fails("--history", "3", "--data", saved.given.binary,
+          text="No such file" if WINDOWS else "Not a directory")
     fails("--data", saved.path, text="needs --history")
     fails("--history", "3", "--block-size", "2048", "--line-size", "1024", text="--block-size")
     fails("--port", "70000", text="invalid option")
@@ -1633,14 +1652,33 @@ SCENARIOS = [
 ]
 
 
+if WINDOWS:
+    # these need ulimit, lsof, chmod or a pipe that does not block
+    UNIX_ONLY = [
+        test_no_descriptors_left,
+        test_kernel_keeps_little_for_a_slow_client,
+        test_disk_fails_for_a_while,
+        test_nobody_reads_the_log,
+    ]
+    BUILDS = {name: flags for name, flags in BUILDS.items() if "tsan" not in name}
+    # a scenario without tests is not run, numbers of the others do not change
+    SCENARIOS = [
+        (build, options, [t for t in tests if t not in UNIX_ONLY and build in BUILDS], limit)
+        for build, options, tests, limit in SCENARIOS
+    ]
+
+
 def is_slow(scenario):
     build, _, tests, _ = scenario
     return build == "no_memory" or any(t in STORAGE + SNAPSHOTS + FAULTS for t in tests)
 
 
 def compile_binary(name, flags, sources):
-    command = [CC, "-std=c99", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-pthread"]
+    command = [CC, "-std=gnu99" if WINDOWS else "-std=c99", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-pthread"]
     command += ["-fno-omit-frame-pointer", "-I", f"{ROOT}/include", *flags, *sources]
+    if WINDOWS:
+        command += ["-D_WIN32_WINNT=0x0A00", "-D__USE_MINGW_ANSI_STDIO=1", "-static", "-lws2_32"]
+        name += ".exe"
     return subprocess.Popen([*command, "-o", f"{OUT}/{name}"])
 
 
@@ -1648,7 +1686,8 @@ def run_scenario(number, build, options, tests, fd_limit):
     title = f"{build} {options}" + (f" ulimit={fd_limit}" if fd_limit else "")
     results = []
     began = time.time()
-    server = Server(f"{OUT}/{build}", options.split(), FIRST_PORT + number, fd_limit)
+    binary = f"{OUT}/{build}" + (".exe" if WINDOWS else "")
+    server = Server(binary, options.split(), FIRST_PORT + number, fd_limit)
     for test in tests:
         try:
             test(server)
@@ -1675,7 +1714,8 @@ def main():
     # it includes network.c to reach the server from the same process
     others = [s for s in sources if os.path.basename(s) not in ("main.c", "network.c")]
     shutdown = [f"{ROOT}/tests/shutdown.c", *others]
-    compilers.append(compile_binary("shutdown", ASAN, shutdown))
+    if not WINDOWS:
+        compilers.append(compile_binary("shutdown", ASAN, shutdown))
     if any([compiler.wait() for compiler in compilers]):
         sys.exit("build failed")
 
@@ -1701,7 +1741,7 @@ def main():
                 failures += error is not None
                 passed += error is None
 
-    if word in "shutdown":
+    if word in "shutdown" and not WINDOWS:
         result = subprocess.run(
             [f"{OUT}/shutdown", str(FIRST_PORT + 99)], capture_output=True, text=True
         )

@@ -4,19 +4,14 @@
 
 #include "client.h"
 
+#include "platform.h"
+
 #include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 
 #ifdef MSG_NOSIGNAL
 #define SEND_FLAGS MSG_NOSIGNAL
@@ -65,39 +60,18 @@ static void set_error(char *error, const char *what, const char *detail) {
 
 // wakes up a thread that waits for a socket
 typedef struct {
-    int read_fd;
-    int write_fd;
+    int fds[2];
     int is_stopped;
 } Waker;
 
 static int waker_open(Waker *waker) {
-    int fds[2];
-
     waker->is_stopped = 0;
-    if (pipe(fds) < 0)
-        return -1;
-
-    for (int i = 0; i < 2; i++) {
-        fcntl(fds[i], F_SETFD, FD_CLOEXEC);
-        fcntl(fds[i], F_SETFL, O_NONBLOCK);
-    }
-
-    waker->read_fd = fds[0];
-    waker->write_fd = fds[1];
-    return 0;
+    return wake_open(waker->fds);
 }
 
-static void waker_close(Waker *waker) {
-    close(waker->read_fd);
-    close(waker->write_fd);
-}
+static void waker_close(Waker *waker) { wake_close(waker->fds); }
 
-static void wake(Waker *waker) {
-    // if the pipe is full then it is already awake
-    ssize_t written = write(waker->write_fd, "x", 1);
-
-    (void)written;
-}
+static void wake(Waker *waker) { wake_send(waker->fds); }
 
 static void stop(Waker *waker) {
     __atomic_store_n(&waker->is_stopped, 1, __ATOMIC_RELEASE);
@@ -112,7 +86,7 @@ static int is_stopped(const Waker *waker) {
 // RELAY_CLOSED if it is stopped. fd can be -1.
 static int wait_for(int fd, short events, Waker *waker, int64_t deadline) {
     struct pollfd fds[2] = {
-        {.fd = waker->read_fd, .events = POLLIN},
+        {.fd = waker->fds[0], .events = POLLIN},
         {.fd = fd, .events = events},
     };
     int timeout = -1;
@@ -128,12 +102,8 @@ static int wait_for(int fd, short events, Waker *waker, int64_t deadline) {
 
     int ready = poll(fds, 2, timeout);
 
-    if (ready > 0 && fds[0].revents != 0) {
-        char ignored[64];
-
-        while (read(waker->read_fd, ignored, sizeof(ignored)) > 0)
-            ;
-    }
+    if (ready > 0 && fds[0].revents != 0)
+        wake_clear(waker->fds);
 
     if (is_stopped(waker))
         return RELAY_CLOSED;
@@ -158,7 +128,7 @@ typedef struct {
 
 static void link_close(Link *link) {
     if (link->fd >= 0)
-        close(link->fd);
+        socket_close(link->fd);
     free(link->input);
     link->fd = -1;
     link->input = NULL;
@@ -323,8 +293,8 @@ static int connect_address(const struct addrinfo *address, Waker *waker,
         return RELAY_LOST;
     }
 
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    fcntl(fd, F_SETFL, O_NONBLOCK);
+    socket_keep_private(fd);
+    socket_set_blocking(fd, 0);
     // messages are already collected, waiting for more is only latency
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
 #ifdef SO_NOSIGPIPE
@@ -338,7 +308,7 @@ static int connect_address(const struct addrinfo *address, Waker *waker,
     if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer)) < 0 ||
         setsockopt(fd, SOL_SOCKET, SO_SNDLOWAT, &low, sizeof(low)) < 0) {
         set_error(error, "setsockopt", strerror(errno));
-        close(fd);
+        socket_close(fd);
         return RELAY_LOST;
     }
 #endif
@@ -346,7 +316,7 @@ static int connect_address(const struct addrinfo *address, Waker *waker,
     int result = RELAY_OK;
     int problem = 0;
 
-    if (connect(fd, address->ai_addr, address->ai_addrlen) < 0) {
+    if (connect(fd, address->ai_addr, (socklen_t)address->ai_addrlen) < 0) {
         problem = errno;
 
         while (problem == EINPROGRESS || problem == EINTR) {
@@ -372,7 +342,7 @@ static int connect_address(const struct addrinfo *address, Waker *waker,
     if (result == RELAY_OK)
         *connected = fd;
     else
-        close(fd);
+        socket_close(fd);
     return result;
 }
 

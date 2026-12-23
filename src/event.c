@@ -1,9 +1,25 @@
 #include "event.h"
 
 #include <stddef.h>
-#include <unistd.h>
 
 #define BATCH_MAX 256
+
+#ifndef _WIN32
+
+void event_close(int loop) { close(loop); }
+
+// closing the fd is enough
+void event_forget(int loop, int fd) {
+    (void)loop;
+    (void)fd;
+}
+
+void event_expect_end(int loop, int fd) {
+    (void)loop;
+    (void)fd;
+}
+
+#endif
 
 #ifdef __linux__
 
@@ -87,6 +103,273 @@ void event_wake(int wake) {
 }
 
 void event_remove_wake(int wake) { close(wake); }
+
+#elif defined(_WIN32)
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+// one for each worker and one for the server without workers
+#define LOOP_MAX 128
+// see event_wait
+#define HANGUP_RETRY_MS 10
+
+typedef struct {
+    // the first one is for waking up
+    WSAPOLLFD *fds;
+    char *is_ending;
+    uint32_t count;
+    uint32_t capacity;
+    // results start from here if there are too many
+    uint32_t next;
+
+    // place of a descriptor in fds, 0 if it is not there
+    uint32_t *index_of;
+    size_t index_capacity;
+
+    int wake[2];
+    // nobody sends another one until this is seen
+    int is_woken;
+} Loop;
+
+// a loop is a number like the others, it is the place in this
+static Loop *loops[LOOP_MAX];
+static pthread_mutex_t loops_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void free_loop(Loop *loop) {
+    free(loop->fds);
+    free(loop->is_ending);
+    free(loop->index_of);
+    free(loop);
+}
+
+int event_open(void) {
+    Loop *loop = calloc(1, sizeof(*loop));
+
+    if (loop == NULL)
+        return -1;
+
+    loop->capacity = 64;
+    loop->fds = calloc(loop->capacity, sizeof(*loop->fds));
+    loop->is_ending = calloc(loop->capacity, 1);
+
+    if (loop->fds == NULL || loop->is_ending == NULL ||
+        wake_open(loop->wake) < 0) {
+        free_loop(loop);
+        return -1;
+    }
+
+    loop->fds[0].fd = (SOCKET)loop->wake[0];
+    loop->fds[0].events = POLLIN;
+    loop->count = 1;
+
+    int number = -1;
+
+    pthread_mutex_lock(&loops_lock);
+    for (int i = 0; i < LOOP_MAX && number < 0; i++) {
+        if (loops[i] == NULL) {
+            loops[i] = loop;
+            number = i;
+        }
+    }
+    pthread_mutex_unlock(&loops_lock);
+
+    if (number < 0) {
+        wake_close(loop->wake);
+        free_loop(loop);
+        errno = EMFILE;
+    }
+
+    return number;
+}
+
+static Loop *get_loop(int number) {
+    pthread_mutex_lock(&loops_lock);
+    Loop *loop = loops[number];
+    pthread_mutex_unlock(&loops_lock);
+
+    return loop;
+}
+
+void event_close(int number) {
+    pthread_mutex_lock(&loops_lock);
+    Loop *loop = loops[number];
+    loops[number] = NULL;
+    pthread_mutex_unlock(&loops_lock);
+
+    wake_close(loop->wake);
+    free_loop(loop);
+}
+
+static int add_fd(Loop *loop, int fd) {
+    if ((size_t)fd >= loop->index_capacity) {
+        size_t capacity = loop->index_capacity ? loop->index_capacity : 1024;
+
+        while (capacity <= (size_t)fd)
+            capacity *= 2;
+
+        uint32_t *grown =
+            realloc(loop->index_of, capacity * sizeof(*loop->index_of));
+
+        if (grown == NULL)
+            return -1;
+
+        memset(grown + loop->index_capacity, 0,
+               (capacity - loop->index_capacity) * sizeof(*grown));
+        loop->index_of = grown;
+        loop->index_capacity = capacity;
+    }
+
+    if (loop->count == loop->capacity) {
+        uint32_t capacity = loop->capacity * 2;
+        WSAPOLLFD *fds = realloc(loop->fds, capacity * sizeof(*fds));
+
+        if (fds == NULL)
+            return -1;
+        loop->fds = fds;
+
+        char *is_ending = realloc(loop->is_ending, capacity);
+
+        if (is_ending == NULL)
+            return -1;
+        loop->is_ending = is_ending;
+        loop->capacity = capacity;
+    }
+
+    loop->fds[loop->count].fd = (SOCKET)fd;
+    loop->fds[loop->count].revents = 0;
+    loop->is_ending[loop->count] = 0;
+    loop->index_of[fd] = loop->count++;
+    return 0;
+}
+
+static uint32_t find_fd(const Loop *loop, int fd) {
+    return (size_t)fd < loop->index_capacity ? loop->index_of[fd] : 0;
+}
+
+void event_forget(int number, int fd) {
+    Loop *loop = get_loop(number);
+    uint32_t i = find_fd(loop, fd);
+
+    if (i == 0)
+        return;
+
+    loop->count--;
+    loop->fds[i] = loop->fds[loop->count];
+    loop->is_ending[i] = loop->is_ending[loop->count];
+    loop->index_of[(size_t)loop->fds[i].fd] = i;
+    loop->index_of[fd] = 0;
+}
+
+int event_change(int number, int fd, short old_events, short new_events) {
+    Loop *loop = get_loop(number);
+
+    (void)old_events;
+
+    if (new_events == 0) {
+        event_forget(number, fd);
+        return 0;
+    }
+
+    if (find_fd(loop, fd) == 0 && add_fd(loop, fd) < 0)
+        return -1;
+
+    loop->fds[find_fd(loop, fd)].events = new_events;
+    return 0;
+}
+
+void event_expect_end(int number, int fd) {
+    Loop *loop = get_loop(number);
+    uint32_t i = find_fd(loop, fd);
+
+    if (i != 0)
+        loop->is_ending[i] = 1;
+}
+
+int event_wait(int number, struct pollfd *results, int max, int timeout_ms) {
+    Loop *loop = get_loop(number);
+    ULONGLONG start = GetTickCount64();
+
+    for (uint32_t i = 1; i < loop->count; i++) {
+        if (loop->is_ending[i])
+            timeout_ms = 0;
+    }
+
+    while (1) {
+        int left = -1;
+
+        if (timeout_ms >= 0) {
+            ULONGLONG passed = GetTickCount64() - start;
+
+            left = passed < (ULONGLONG)timeout_ms ? timeout_ms - (int)passed : 0;
+        }
+
+        if (WSAPoll(loop->fds, loop->count, left) == SOCKET_ERROR) {
+            errno = WSAGetLastError() == WSAENOBUFS ? ENOBUFS : EINVAL;
+            return -1;
+        }
+
+        int is_woken = loop->fds[0].revents != 0;
+
+        if (is_woken) {
+            // the caller looks at everything after this, so a wake that comes
+            // before the store is not lost
+            wake_clear(loop->wake);
+            __atomic_store_n(&loop->is_woken, 0, __ATOMIC_SEQ_CST);
+        }
+
+        int count = 0;
+        int has_hangup = 0;
+        uint32_t clients = loop->count - 1;
+        uint32_t first = clients > 0 ? loop->next % clients : 0;
+
+        for (uint32_t n = 0; n < clients && count < max; n++) {
+            uint32_t i = 1 + (first + n) % clients;
+            WSAPOLLFD *fd = &loop->fds[i];
+            short revents = (short)(fd->revents & (POLLIN | POLLOUT));
+
+            // like kqueue: end of file and errors are reported as readable or
+            // writable, the next recv or send returns the real reason
+            if (loop->is_ending[i] || (fd->revents & (POLLERR | POLLNVAL)))
+                revents = fd->events;
+            else if (fd->revents & POLLHUP) {
+                if (fd->events & POLLIN)
+                    revents |= POLLIN;
+                else if (revents == 0)
+                    has_hangup = 1;
+            }
+
+            if (revents == 0)
+                continue;
+
+            results[count].fd = (int)fd->fd;
+            results[count].events = 0;
+            results[count].revents = revents;
+            count++;
+            loop->next = i;
+        }
+
+        if (count > 0 || is_woken || left == 0)
+            return count;
+
+        // the other side does not send anymore and we do not read now. there is
+        // nothing to do, but WSAPoll cannot wait without reporting it.
+        if (has_hangup)
+            Sleep(HANGUP_RETRY_MS);
+    }
+}
+
+int event_add_wake(int loop) { return loop; }
+
+void event_wake(int wake) {
+    Loop *loop = get_loop(wake);
+
+    if (!__atomic_exchange_n(&loop->is_woken, 1, __ATOMIC_SEQ_CST))
+        wake_send(loop->wake);
+}
+
+void event_remove_wake(int wake) { (void)wake; }
 
 #else
 

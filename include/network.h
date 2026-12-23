@@ -3,9 +3,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <poll.h>
 
 #include "config.h"
+#include "platform.h"
 #include "subscribers.h"
 #include "topic.h"
 

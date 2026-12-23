@@ -33,15 +33,11 @@
 // TODO: Evaluate IPC overhead and worker assignment strategies.
 
 #include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 // how long to wait before trying again when there is no fd or memory for a new
 // client or worker
@@ -122,17 +118,8 @@ typedef struct {
 } Worker;
 
 static int set_blocking(int fd, int blocking) {
-    int flags = fcntl(fd, F_GETFL, 0);
-
-    if (flags < 0) {
-        log_errno("fcntl");
-        return -1;
-    }
-
-    flags = blocking ? flags & ~O_NONBLOCK : flags | O_NONBLOCK;
-
-    if (fcntl(fd, F_SETFL, flags) < 0) {
-        log_errno("fcntl");
+    if (socket_set_blocking(fd, blocking) < 0) {
+        log_errno("set_blocking");
         return -1;
     }
 
@@ -143,8 +130,8 @@ static int set_blocking(int fd, int blocking) {
 static int prepare_socket(int fd) {
     int size = (int)config.block_size;
 
-    // linux does not let us change it, but there send always tells how much it
-    // took
+    // linux and windows do not let us change it, but there send always tells how
+    // much it took
     if (setsockopt(fd, SOL_SOCKET, SO_SNDLOWAT, &size, sizeof(size)) < 0 &&
         errno != ENOPROTOOPT) {
         log_errno("setsockopt");
@@ -329,6 +316,13 @@ static int watch_client(Connection *conn, uint32_t i) {
     return watch(conn, i, events);
 }
 
+// for callers that cannot remove it. the next wait reports this socket and it is
+// released from the normal disconnect path.
+static void end_client(Connection *conn, uint32_t i) {
+    shutdown(conn->fds[i].fd, SHUT_RDWR);
+    event_expect_end(conn->loop, conn->fds[i].fd);
+}
+
 // call this once in every round while there is a starved client
 static void retry_clients(Connection *conn) {
     conn->has_starved = 0;
@@ -343,13 +337,13 @@ static void retry_clients(Connection *conn) {
         flush_buffer(conn->fds[i].fd, &conn->clients[i].out);
 
         if (watch_client(conn, i) < 0)
-            shutdown(conn->fds[i].fd, SHUT_RDWR);
+            end_client(conn, i);
     }
 }
 
 static void free_connection(Connection *conn) {
     if (conn->loop >= 0)
-        close(conn->loop);
+        event_close(conn->loop);
 
     subscribers_free(&conn->subscribers);
     free(conn->input);
@@ -587,7 +581,8 @@ static void close_client(Connection *conn, uint32_t i) {
     leave_topics(conn, i);
     // before close, another thread can get the same number after that
     set_index(conn, conn->fds[i].fd, 0);
-    close(conn->fds[i].fd);
+    event_forget(conn->loop, conn->fds[i].fd);
+    socket_close(conn->fds[i].fd);
     free(conn->clients[i].inbuf);
     free(conn->clients[i].out.data);
 }
@@ -688,7 +683,7 @@ static void send_row(Connection *conn, uint32_t slot, uint64_t sequence,
             leave_topics(conn, i);
             client->out.len = 0;
             watch_client(conn, i);
-            shutdown(conn->fds[i].fd, SHUT_RDWR);
+            end_client(conn, i);
         }
     }
 }
@@ -1169,7 +1164,7 @@ static ClientEvent add_client(Connection *conn, int new_socket) {
 
     if (inbuf == NULL || prepare_client(new_socket) < 0) {
         free(inbuf);
-        close(new_socket);
+        socket_close(new_socket);
         return CLIENT_ERROR;
     }
 
@@ -1352,7 +1347,7 @@ static void *worker_main(void *arg) {
                     if (worker->conn.count > config.max_clients) {
                         // Reservations in master prevent this; fail on a bad
                         // handoff.
-                        close(message->fd);
+                        socket_close(message->fd);
                         worker->error = 1;
 
                     } else if (add_client(&worker->conn, message->fd) < 0 &&
@@ -1400,13 +1395,13 @@ static void *worker_main(void *arg) {
     while (!worker->is_stopped &&
            receive_message(master_fd, &worker->master) > 0) {
         if (worker->master.in.type == WORKER_ADD)
-            close(worker->master.in.fd);
+            socket_close(worker->master.in.fd);
         else if (worker->master.in.type == WORKER_STOP)
             worker->is_stopped = 1;
     }
 
     free(worker->master.out.data);
-    close(master_fd);
+    socket_close(master_fd);
     free(worker);
     return NULL;
 }
@@ -1437,7 +1432,7 @@ static int start_worker(WorkerInfo *info, struct pollfd *pfd, uint32_t index) {
 
     // creates a socket for communicating with sockets between master
     // and workers
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) {
+    if (socket_pair(pair) < 0) {
         log_errno("socketpair");
         free(worker);
         return -1;
@@ -1486,8 +1481,8 @@ static int start_worker(WorkerInfo *info, struct pollfd *pfd, uint32_t index) {
 
     if (err != 0) {
         free(worker);
-        close(pair[0]);
-        close(pair[1]);
+        socket_close(pair[0]);
+        socket_close(pair[1]);
         return -1;
     }
 
@@ -1526,7 +1521,7 @@ static void stop_worker(WorkerInfo *info, struct pollfd *pfd) {
     shutdown(pfd->fd, SHUT_WR);
 
     pthread_join(info->thread, NULL);
-    close(pfd->fd);
+    socket_close(pfd->fd);
     free(info->channel.out.data);
 
     info->channel = (Channel){0};
@@ -1684,14 +1679,14 @@ static int serve_workers(Server *srv) {
 
         // if even that one is full then there is no space in the server
         if (workers[target].count >= config.max_clients) {
-            close(new_socket);
+            socket_close(new_socket);
             continue;
         }
 
         // sends a incoming conections data to a worker via pairsocket
         if (send_control(fds[target].fd, &workers[target].channel, WORKER_ADD,
                          new_socket) < 0) {
-            close(new_socket);
+            socket_close(new_socket);
             log_line("worker %u failed", target);
             stop_worker(&workers[target], &fds[target]);
             continue;
@@ -1737,7 +1732,7 @@ int server_las(Server *srv) {
         bind(srv->server_fd, (struct sockaddr *)&address, sizeof(address));
 
     if (err < 0) {
-        perror("bind");
+        log_errno("bind");
         return -1;
     }
 
@@ -1749,7 +1744,7 @@ int server_las(Server *srv) {
     err = listen(srv->server_fd, SOMAXCONN);
 
     if (err < 0) {
-        perror("listen");
+        log_errno("listen");
         return -1;
     }
 
@@ -1823,7 +1818,7 @@ int server_las(Server *srv) {
                 accept_wait = accept_should_wait();
 
             } else if (srv->conn->count > config.max_clients) {
-                close(new_socket);
+                socket_close(new_socket);
 
             } else {
                 add_client(srv->conn, new_socket);
@@ -1863,7 +1858,7 @@ void server_close(Server *srv) {
 
     storage_close();
 
-    close(srv->server_fd);
+    socket_close(srv->server_fd);
     srv->server_fd = -1;
 }
 
@@ -1872,23 +1867,31 @@ Server make_server(const Config *given) {
     ret.server_fd = -1;
     ret.config = *given;
 
+#ifdef SIGPIPE
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
 
     if (server_fd < 0) {
-        perror("socket");
+        log_errno("socket");
         return ret;
     }
 
     int opt = 1;
 
-    int err =
-        setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef _WIN32
+    // SO_REUSEADDR lets another program take the port there
+    int option = SO_EXCLUSIVEADDRUSE;
+#else
+    int option = SO_REUSEADDR;
+#endif
+
+    int err = setsockopt(server_fd, SOL_SOCKET, option, &opt, sizeof(opt));
 
     if (err < 0) {
-        perror("setsockopt");
-        close(server_fd);
+        log_errno("setsockopt");
+        socket_close(server_fd);
         return ret;
     }
 

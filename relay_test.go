@@ -11,6 +11,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -391,7 +393,7 @@ func testBadConnection(t *testing.T, workers int) {
 
 func TestServerRestarts(t *testing.T) {
 	t.Parallel()
-	server := startServer(t, ServerConfig{Workers: 2, History: 1000, Data: t.TempDir()})
+	server := startServer(t, ServerConfig{Workers: 2, History: 1000, Data: filepath.Join(t.TempDir(), "geçmiş")})
 	pub, sub := pubSub(t, server.client(), "restart", "restart")
 	check(t, pub.Send([]byte("before")))
 	check(t, pub.Flush())
@@ -416,6 +418,9 @@ func TestServerRestarts(t *testing.T) {
 
 // a server that is there but does not answer
 func TestSilentServer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a process cannot be paused with kill")
+	}
 	t.Parallel()
 	server := startServer(t, ServerConfig{History: 100})
 	client := server.client()

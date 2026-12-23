@@ -4,6 +4,8 @@
 
 C ve unix syscall'ları ile yazılmış, topic tabanlı basit bir pub/sub sunucusu ve istemcisi. Go paketi aynı C kodunun üstünde ince bir sarmalayıcı. Komutlar ve protokol: [docs/start.md](docs/start.md).
 
+> **Bu bir öğrenme projesi.** Bir broker'ın içeride nasıl çalıştığını anlamak için yazıldı. Kimlik doğrulama ve şifreleme yok, sunucu bütün ağ arayüzlerini dinliyor. Üretimde [NATS](https://nats.io), IoT için [Mosquitto](https://mosquitto.org) kullanın.
+
 ## Go
 
 ```
@@ -142,16 +144,15 @@ Topic'ler istemcilere eşit dağıtılıyor. Birden çok topic'i olan publisher 
 
 Darboğazların ayrıntılı analizi: [docs/worker-olceklenme-raporu.md](docs/worker-olceklenme-raporu.md). Oradaki sayılar başka bir üreteçle ölçüldü, bu tabloyla doğrudan karşılaştırılmamalı.
 
-## Sırada ne var
+## Eksikler
 
-Henüz karar verilmedi. Seçenekler:
+Bilinerek bırakıldı, yeni özellik planlanmıyor:
 
-- **`--bind` ve `AUTH`.** Sunucu bütün ağ arayüzlerini dinliyor ve kimlik doğrulama yok, güvenilmeyen bir ağa açılmamalı.
-- **Diske yazılınca onay.** Onayın diski beklemesi, isteyen yayıncı için.
-- **Topic değişen yükü hızlandırmak.** Farklı topic'lerin mesajlarını da tek blokta taşımak. En yavaş senaryoları hedefliyor.
-- **Linux'ta ve ayrı bir üreteç makinesiyle ölçmek.** Worker'ların ölçeklenmemesi koddan mı, macOS loopback'inden ve paylaşılan çekirdeklerden mi geliyor, bunu ayırır.
-- **Varsayılan worker sayısını düşürmek.** `--workers` sayısız verilince 4 worker açılıyor, bu makinede 1 veya 2 daha iyi.
-- **Bağlantıları trafiğe göre dağıtmak.** Bugün yalnızca bağlantı sayısına bakılıyor.
+- **Güvenlik.** Kimlik doğrulama, TLS ve dinlenecek adresi seçme yok.
+- **Diske yazılınca onay yok.** Onay yalnızca mesajın sunucunun belleğinde olduğunu söyler.
+- **Topic değişen yük yavaş.** Farklı topic'lerin mesajları tek blokta taşınmıyor.
+- **4 ve 8 worker bu ölçümde kazandırmadı.** Sebep kod mu, macOS loopback'i ve paylaşılan çekirdekler mi, ayrılmadı. `--workers` sayısız verilince 4 worker açılıyor, bu makinede 1 veya 2 daha iyi.
+- **Bağlantılar trafiğe göre dağıtılmıyor.** Yalnızca bağlantı sayısına bakılıyor.
 
 ## Lisans
 

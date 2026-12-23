@@ -66,7 +66,8 @@ typedef struct {
 
 // gives a sequence number to the lines and saves them to history. takes the
 // name because publisher can be already gone. lines must end with '\n'.
+// line_count must be correct, counting them here would keep everybody waiting.
 Published topic_publish(const char *name, size_t name_length, const char *lines,
-                        size_t length);
+                        size_t length, uint32_t line_count);
 
 #endif

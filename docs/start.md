@@ -38,3 +38,5 @@ PUB and SUB simultaneously wont be supported for the first versions.
 
 make            debug build with sanitizers, bin/relay
 make release    bin/relay-release
+make test       needs python3
+make bench      throughput by publisher, subscriber and topic counts, with 0, 1, 2, 4 and 8 workers

@@ -72,8 +72,11 @@ typedef struct {
     // how much to read at once, see finish_input
     size_t read_size;
 
-    // not read until the channel to master has space again
+    // not read until the mailboxes have space again
     int is_paused;
+
+    // not read anymore, it is released after everything in out is sent
+    int is_closing;
 
     OutBuffer out;
 } Client;

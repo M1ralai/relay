@@ -19,4 +19,12 @@ int event_change(int loop, int fd, short old_events, short new_events);
 // returns the number of results, 0 on timeout, -1 on error.
 int event_wait(int loop, struct pollfd *results, int max, int timeout_ms);
 
+// another thread can interrupt event_wait with event_wake. a wake is remembered
+// if nobody is waiting, and many of them can become one. it is reported as a
+// ready descriptor that is not one of the watched ones, just ignore it.
+// returns what event_wake needs, or -1. remove it before closing the loop.
+int event_add_wake(int loop);
+void event_wake(int wake);
+void event_remove_wake(int wake);
+
 #endif

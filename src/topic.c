@@ -512,7 +512,7 @@ static void save_line_locked(Topic *topic, const char *data, size_t length) {
 }
 
 Published topic_publish(const char *name, size_t name_length, const char *lines,
-                        size_t length) {
+                        size_t length, uint32_t line_count) {
     Published published = {0};
 
     pthread_mutex_lock(&lock);
@@ -521,15 +521,18 @@ Published topic_publish(const char *name, size_t name_length, const char *lines,
     Topic *topic = find_or_create_locked(name, name_length);
 
     if (topic != NULL) {
-        size_t start = 0;
+        // without history nobody needs the lines one by one
+        size_t start = history_max > 0 ? 0 : length;
+
+        if (history_max == 0)
+            last_sequence += line_count;
 
         while (start < length) {
             const char *end = memchr(lines + start, '\n', length - start);
             size_t line_length = (size_t)(end - (lines + start)) + 1;
 
             last_sequence++;
-            if (history_max > 0)
-                save_line_locked(topic, lines + start, line_length);
+            save_line_locked(topic, lines + start, line_length);
 
             start += line_length;
         }

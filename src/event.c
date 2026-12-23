@@ -7,7 +7,9 @@
 
 #ifdef __linux__
 
+#include <stdint.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 
 int event_open(void) { return epoll_create1(EPOLL_CLOEXEC); }
 
@@ -55,6 +57,36 @@ int event_wait(int loop, struct pollfd *results, int max, int timeout_ms) {
 
     return count;
 }
+
+// edge triggered: every write is reported once, so nobody has to read it
+int event_add_wake(int loop) {
+    int wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+    if (wake < 0)
+        return -1;
+
+    struct epoll_event event = {0};
+
+    event.data.fd = wake;
+    event.events = EPOLLIN | EPOLLET;
+
+    if (epoll_ctl(loop, EPOLL_CTL_ADD, wake, &event) < 0) {
+        close(wake);
+        return -1;
+    }
+
+    return wake;
+}
+
+void event_wake(int wake) {
+    uint64_t one = 1;
+    // fails only if the counter is full, that takes 2^64 wakes
+    ssize_t written = write(wake, &one, sizeof(one));
+
+    (void)written;
+}
+
+void event_remove_wake(int wake) { close(wake); }
 
 #else
 
@@ -106,5 +138,26 @@ int event_wait(int loop, struct pollfd *results, int max, int timeout_ms) {
 
     return count;
 }
+
+// there is no descriptor for this, loop is enough. its own number is the
+// identity of the event because it can never be one of the watched ones.
+int event_add_wake(int loop) {
+    struct kevent change;
+
+    EV_SET(&change, (uintptr_t)loop, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0,
+           NULL);
+
+    return kevent(loop, &change, 1, NULL, 0, NULL) < 0 ? -1 : loop;
+}
+
+void event_wake(int wake) {
+    struct kevent change;
+
+    EV_SET(&change, (uintptr_t)wake, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    kevent(wake, &change, 1, NULL, 0, NULL);
+}
+
+// closing the loop is enough
+void event_remove_wake(int wake) { (void)wake; }
 
 #endif

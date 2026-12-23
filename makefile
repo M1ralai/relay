@@ -8,7 +8,7 @@ CCFLAGS := -Iinclude -MMD -MP -Werror -Wextra -Wall \
 
 LDFLAGS := $(SANFLAGS) -pthread
 
-# no sanitizers
+# no sanitizers, use this one for benchmarks
 RELEASEFLAGS := -Iinclude -MMD -MP -Werror -Wextra -Wall \
                 -Wpedantic -Wconversion -std=c99 -O2 -pthread
 
@@ -42,6 +42,16 @@ $(BINDIR)/relay-release: $(RELEASEOBJ)
 $(LIBDIR)/release/%.o: $(SRCDIR)/%.c
 	mkdir -p $(LIBDIR)/release
 	$(CC) $(RELEASEFLAGS) $(DEFS) -c $< -o $@
+
+# needs python3. builds its own binaries under lib/test
+.PHONY: test
+test:
+	CC=$(CC) python3 tests/relay_test.py
+
+.PHONY: bench
+bench: release
+	$(CC) -std=c11 -O2 -Wall -Wextra -pthread tests/bench.c -o $(BINDIR)/bench
+	python3 tests/bench.py
 
 .PHONY: clean
 clean:

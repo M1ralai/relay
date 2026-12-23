@@ -1,10 +1,11 @@
 #include "network.h"
 #include "event.h"
 #include "log.h"
+#include "mailbox.h"
 
-// published messages are forwarded only to the workers that have a subscriber
-// for that topic. all of them pass through master, so every subscriber of a
-// topic sees the same order.
+// master only accepts connections, gives them to workers and replaces the
+// failed workers. published messages never pass through it: workers leave them
+// directly to the workers that have a subscriber for that topic, see mailbox.h.
 
 // some parts of the implementation are unnecessarily long, but
 // i don't want to introduce functions just to reduce line count.
@@ -37,7 +38,6 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
-#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,7 +48,7 @@
 #define LINE_MAX_SIZE 1024
 
 // a stream of messages moves in blocks up to this size: one recv from the
-// publisher, one publish through the channels and one send for each subscriber.
+// publisher, one block in the mailboxes and one send for each subscriber.
 //
 // it is also the most bytes for one send. macos can take a part of the data and
 // still return ENOBUFS, then nobody knows how much was sent and trying again
@@ -67,7 +67,7 @@
 #define CLIENT_SNDBUF (64 * 1024)
 #endif
 
-// lines in one publish. a block has space for the header too
+// lines in one publish
 #define PUBLISH_MAX (BLOCK_MAX - 64)
 
 #if PUBLISH_MAX < 2 * LINE_MAX_SIZE
@@ -77,15 +77,6 @@
 #error "a block must fit into CLIENT_SNDBUF, otherwise send can take a part of it"
 #endif
 
-// publishes are paused while a worker <-> master channel has more than this
-// waiting. it is a soft limit: control messages are always accepted.
-// everything waits behind these bytes, other topics and new clients too, so a
-// big limit is only latency. the socket itself has space for two more blocks,
-// that is enough to keep the other end busy.
-#ifndef CHANNEL_OUT_MAX
-#define CHANNEL_OUT_MAX BLOCK_MAX
-#endif
-
 // how long to wait before trying again when there is no fd or memory for a new
 // client or worker
 #define RETRY_MS 100
@@ -93,14 +84,9 @@
 // same thing for sending. shorter, because clients are waiting for the data
 #define STARVED_RETRY_MS 10
 
-// most messages to read from a channel after one wait. less system calls, but
-// without a limit clients could wait for too long.
-#ifndef CHANNEL_READ_MAX
+// most messages to read from a channel after one wait, others should not wait
+// for too long
 #define CHANNEL_READ_MAX 16
-#endif
-
-// same limit in bytes, a worker sends them to every subscriber it has
-#define CHANNEL_READ_BYTES (2 * BLOCK_MAX)
 
 // most ready descriptors to handle in one round
 #define READY_MAX 256
@@ -118,21 +104,22 @@ typedef enum {
 typedef enum {
     WORKER_ADD,
     WORKER_AVAILABLE,
-    WORKER_PUBLISH,
+    // last message of master, see stop_worker
+    WORKER_STOP,
 } WorkerMessageType;
 
-// without workers only length and data are used
 typedef struct {
     WorkerMessageType type;
     int fd;
-    topic_id topic;
-    uint32_t slot;
-    uint64_t sequence;
-    size_t length;
-    // only the used part goes through the socket, see worker_message_size.
-    // it is big, so do not fill it with zeros for nothing.
-    char data[PUBLISH_MAX];
 } WorkerMessage;
+
+// consecutive lines of the same topic, what handle_input wants to publish
+typedef struct {
+    size_t length;
+    // how many lines, so nobody has to count them while holding a lock
+    uint32_t count;
+    char data[PUBLISH_MAX];
+} PublishLines;
 
 // one end of a worker <-> master socketpair, both ends are non-blocking
 typedef struct {
@@ -153,7 +140,12 @@ typedef struct {
     Connection conn;
     Channel master;
 
+    // others wake us up with this, see event_add_wake
+    int wake;
+
     int error;
+    // master will not send anything else
+    int is_stopped;
 } Worker;
 
 static int set_blocking(int fd, int blocking) {
@@ -353,11 +345,12 @@ static int watch_client(Connection *conn, uint32_t i) {
     Client *client = &conn->clients[i];
     short events = 0;
 
-    if (!client->is_paused)
+    if (!client->is_paused && !client->is_closing)
         events |= POLLIN;
     if (client->out.is_starved)
         conn->has_starved = 1;
-    else if (client->out.len > 0)
+    // a closing one is released with this event, even if nothing is left
+    else if (client->out.len > 0 || client->is_closing)
         events |= POLLOUT;
 
     return watch(conn, i, events);
@@ -426,21 +419,11 @@ static int send_client(Connection *conn, uint32_t i, const char *message,
     return watch_client(conn, i);
 }
 
-static inline size_t worker_message_size(const WorkerMessage *message) {
-    return offsetof(WorkerMessage, data) + message->length;
-}
-
-// everything except a publish, they have only a header
 static int send_control(int channel_fd, Channel *channel,
                         WorkerMessageType type, int client_fd) {
-    WorkerMessage message;
+    WorkerMessage message = {.type = type, .fd = client_fd};
 
-    memset(&message, 0, offsetof(WorkerMessage, data));
-    message.type = type;
-    message.fd = client_fd;
-
-    return send_message(channel_fd, &channel->out, &message,
-                        worker_message_size(&message));
+    return send_message(channel_fd, &channel->out, &message, sizeof(message));
 }
 
 static inline int worker_available(int master_fd, Channel *master) {
@@ -451,16 +434,9 @@ static inline int worker_available(int master_fd, Channel *master) {
 // returns 1 when channel->in is a complete message (valid until the next call),
 // 0 when the rest of it has not arrived yet, -1 when the other end is gone.
 static int receive_message(int fd, Channel *channel) {
-    // length is known only after the header
-    size_t header = offsetof(WorkerMessage, data);
-
-    while (channel->in_len < header ||
-           channel->in_len < worker_message_size(&channel->in)) {
-        size_t size = channel->in_len < header
-                          ? header
-                          : worker_message_size(&channel->in);
+    while (channel->in_len < sizeof(channel->in)) {
         ssize_t nr = recv(fd, (char *)&channel->in + channel->in_len,
-                          size - channel->in_len, 0);
+                          sizeof(channel->in) - channel->in_len, 0);
 
         if (nr < 0) {
             if (errno == EINTR)
@@ -482,8 +458,8 @@ static int receive_message(int fd, Channel *channel) {
     return 1;
 }
 
-// publishers are paused when they have something to say but the channel to
-// master is full, tcp slows them down for us.
+// publishers are paused when they have something to say but a mailbox is full,
+// tcp slows them down for us.
 static int pause_client(Connection *conn, uint32_t i) {
     conn->clients[i].is_paused = 1;
     conn->paused_count++;
@@ -917,12 +893,13 @@ static const char *join_topic(Connection *conn, uint32_t i, const char *line,
 // CLIENT_PUBLISHED means there can be more lines, call it again after
 // publishing. a message has only one topic, so it stops when topic changes.
 static ClientEvent handle_input(Connection *conn, uint32_t i,
-                                WorkerMessage *published) {
+                                PublishLines *published) {
     Client *client = &conn->clients[i];
     ClientTopic *current = NULL;
     char *newline;
 
     published->length = 0;
+    published->count = 0;
 
     while ((newline = memchr(conn->input + conn->input_start, '\n',
                              conn->input_len - conn->input_start)) != NULL) {
@@ -964,6 +941,7 @@ static ClientEvent handle_input(Connection *conn, uint32_t i,
                 memcpy(published->data + published->length + 4, name,
                        length - 4);
                 published->length += length;
+                published->count++;
                 current = topic;
                 conn->input_start += length + 1;
                 continue;
@@ -1017,8 +995,15 @@ static ClientEvent handle_input(Connection *conn, uint32_t i,
     if (conn->input_len - conn->input_start >= LINE_MAX_SIZE) {
         const char *message = "-ERR line is too long\n";
 
-        send_client(conn, i, message, strlen(message));
-        return CLIENT_ERROR;
+        if (send_client(conn, i, message, strlen(message)) < 0 ||
+            client->out.len == 0)
+            return CLIENT_ERROR;
+
+        // socket did not accept the answer yet, closing now would lose it
+        leave_topics(conn, i);
+        client->is_closing = 1;
+
+        return watch_client(conn, i) < 0 ? CLIENT_ERROR : CLIENT_OK;
     }
 
     finish_input(conn, client);
@@ -1027,7 +1012,7 @@ static ClientEvent handle_input(Connection *conn, uint32_t i,
 
 // only decides what to do with the poll event
 static ClientEvent handle_client(Connection *conn, uint32_t i,
-                                 WorkerMessage *published) {
+                                 PublishLines *published) {
     if (conn->fds[i].revents & (POLLERR | POLLNVAL)) {
         log_line("client socket error occurred");
         return CLIENT_ERROR;
@@ -1037,6 +1022,9 @@ static ClientEvent handle_client(Connection *conn, uint32_t i,
         (flush_buffer(conn->fds[i].fd, &conn->clients[i].out) < 0 ||
          watch_client(conn, i) < 0))
         return CLIENT_ERROR;
+
+    if (conn->clients[i].is_closing)
+        return conn->clients[i].out.len > 0 ? CLIENT_OK : CLIENT_DISCONNECTED;
 
     if (conn->fds[i].revents & POLLIN) {
         ClientEvent event = read_client(conn, i);
@@ -1081,6 +1069,7 @@ static ClientEvent add_client(Connection *conn, int new_socket) {
     conn->clients[i].in_len = 0;
     conn->clients[i].read_size = LINE_MAX_SIZE;
     conn->clients[i].is_paused = 0;
+    conn->clients[i].is_closing = 0;
     conn->clients[i].out = (OutBuffer){0};
 
     conn->count++;
@@ -1100,8 +1089,8 @@ static ClientEvent add_client(Connection *conn, int new_socket) {
     return CLIENT_OK;
 }
 
-// reads from a client and sends what it publishes to master
-static void serve_client(Worker *worker, uint32_t i, WorkerMessage *published) {
+// reads from a client and gives what it publishes to the workers
+static void serve_client(Worker *worker, uint32_t i, PublishLines *published) {
     Connection *conn = &worker->conn;
     int master_fd = conn->fds[0].fd;
     ClientEvent event = handle_client(conn, i, published);
@@ -1109,8 +1098,11 @@ static void serve_client(Worker *worker, uint32_t i, WorkerMessage *published) {
     conn->fds[i].revents = 0;
 
     while (event == CLIENT_PUBLISHED) {
-        if (send_message(master_fd, &worker->master.out, published,
-                         worker_message_size(published)) < 0) {
+        if (mailbox_publish(
+                conn->worker, published->data + 4,
+                message_name_length(published->data, published->length),
+                published->data, published->length, published->count) < 0) {
+            log_errno("mailbox_publish");
             worker->error = 1;
             return;
         }
@@ -1126,6 +1118,33 @@ static void serve_client(Worker *worker, uint32_t i, WorkerMessage *published) {
     }
 }
 
+// sends the blocks in our mailbox to our own subscribers
+static void deliver(Worker *worker) {
+    Block *block = mailbox_take(worker->conn.worker);
+    size_t length = 0;
+
+    if (block == NULL)
+        return;
+
+    while (block != NULL) {
+#ifdef RELAY_TEST_FAULTS
+        // only for tests: this message makes the worker fail
+        if (block->length > 6 &&
+            !memcmp(block->data + block->length - 7, "KILLME\n", 7))
+            worker->error = 1;
+#endif
+        // the rest is only released if we failed
+        if (!worker->error)
+            broadcast(&worker->conn, block->topic, block->slot, block->sequence,
+                      block->data, block->length);
+
+        length += block->length;
+        block = mailbox_release(worker->conn.worker, block);
+    }
+
+    mailbox_done(worker->conn.worker, length);
+}
+
 // worker thread entry point
 static void *worker_main(void *arg) {
     // master allocates and prepares this, worker frees it. it grows with
@@ -1135,24 +1154,26 @@ static void *worker_main(void *arg) {
     Worker *worker = arg;
     int master_fd = worker->conn.fds[0].fd;
 
-    // what our own clients publish. master fills the topic and sequence
-    WorkerMessage published;
-
-    memset(&published, 0, offsetof(WorkerMessage, data));
-    published.type = WORKER_PUBLISH;
+    // what our own clients publish
+    PublishLines published;
 
     while (!worker->error) {
-        // must be before the paused clients. if it makes space after them then
-        // nothing wakes us up to continue them.
         if (worker->master.out.is_starved &&
             flush_buffer(master_fd, &worker->master.out) < 0)
             break;
 
-        // one block can fill the channel again, that is why they take turns.
+        // one block can fill a mailbox again, that is why they take turns.
         // when all of them continue together only the first one is ever read.
         while (worker->conn.paused_count > 0 && !worker->error &&
-               worker->master.out.len < CHANNEL_OUT_MAX)
+               !mailbox_is_full())
             serve_client(worker, resume_next_client(&worker->conn), &published);
+
+        // must be after everything that publishes and just before waiting.
+        // nobody wakes us up for the blocks that we left to ourselves.
+        // it continues even when publishing is paused, so workers never wait
+        // for each other.
+        if (!worker->error)
+            deliver(worker);
 
         if (worker->error)
             break;
@@ -1163,17 +1184,21 @@ static void *worker_main(void *arg) {
         int is_starved =
             worker->conn.has_starved || worker->master.out.is_starved;
 
-        // master is always read, even when publishing is paused. master can
-        // empty its own buffers only this way, so they never wait each other.
         if (watch(&worker->conn, 0,
                   worker->master.out.len > 0 && !worker->master.out.is_starved
                       ? POLLIN | POLLOUT
                       : POLLIN) < 0)
             break;
 
+        int timeout_ms = is_starved ? STARVED_RETRY_MS : -1;
+
+        // there can be space again after deliver, then continue without waiting
+        if (worker->conn.paused_count > 0 &&
+            !mailbox_wait_space(worker->conn.worker))
+            timeout_ms = 0;
+
         int ready[READY_MAX];
-        int ready_count = wait_clients(&worker->conn, ready,
-                                       is_starved ? STARVED_RETRY_MS : -1);
+        int ready_count = wait_clients(&worker->conn, ready, timeout_ms);
 
         if (ready_count < 0) {
             if (errno == EINTR)
@@ -1189,11 +1214,8 @@ static void *worker_main(void *arg) {
 
         if (worker->conn.fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             WorkerMessage *message = &worker->master.in;
-            size_t bytes = 0;
 
-            for (int n = 0; n < CHANNEL_READ_MAX &&
-                            bytes < CHANNEL_READ_BYTES && !worker->error;
-                 n++) {
+            for (int n = 0; n < CHANNEL_READ_MAX && !worker->error; n++) {
                 int received = receive_message(master_fd, &worker->master);
 
                 if (received < 0)
@@ -1201,7 +1223,11 @@ static void *worker_main(void *arg) {
                 if (received <= 0)
                     break;
 
-                if (message->type == WORKER_ADD) {
+                if (message->type == WORKER_STOP) {
+                    worker->is_stopped = 1;
+                    worker->error = 1;
+
+                } else if (message->type == WORKER_ADD) {
                     if (worker->conn.count >= POLL_SIZE) {
                         // Reservations in master prevent this; fail on a bad
                         // handoff.
@@ -1213,21 +1239,6 @@ static void *worker_main(void *arg) {
                                    0) {
                         worker->error = 1;
                     }
-
-                } else if (message->type == WORKER_PUBLISH) {
-#ifdef RELAY_TEST_FAULTS
-                    // only for tests: this message makes the worker fail
-                    if (message->length > 6 &&
-                        !memcmp(message->data + message->length - 7, "KILLME\n",
-                                7)) {
-                        worker->error = 1;
-                        break;
-                    }
-#endif
-                    broadcast(&worker->conn, message->topic, message->slot,
-                              message->sequence, message->data,
-                              message->length);
-                    bytes += message->length;
                 }
             }
 
@@ -1240,7 +1251,7 @@ static void *worker_main(void *arg) {
 
             if ((worker->conn.fds[i].revents & POLLIN) &&
                 worker->conn.clients[i].role != SUB &&
-                worker->master.out.len >= CHANNEL_OUT_MAX) {
+                mailbox_is_full()) {
                 worker->conn.fds[i].revents &= (short)~POLLIN;
                 if (pause_client(&worker->conn, i) < 0)
                     worker->conn.fds[i].revents = POLLERR;
@@ -1256,15 +1267,21 @@ static void *worker_main(void *arg) {
     // Tell master this worker has stopped, but leave reads open for cleanup.
     shutdown(master_fd, SHUT_WR);
 
+    // before the loop, nobody can wake us up after this
+    mailbox_close(worker->conn.worker);
+    event_remove_wake(worker->wake);
     close_connection(&worker->conn);
 
     // master sends everything it has before closing its end, so every ADD
     // arrives here completely and worker is the only owner of those fds.
     set_blocking(master_fd, 1);
 
-    while (receive_message(master_fd, &worker->master) > 0) {
+    while (!worker->is_stopped &&
+           receive_message(master_fd, &worker->master) > 0) {
         if (worker->master.in.type == WORKER_ADD)
             close(worker->master.in.fd);
+        else if (worker->master.in.type == WORKER_STOP)
+            worker->is_stopped = 1;
     }
 
     free(worker->master.out.data);
@@ -1307,8 +1324,7 @@ static int start_worker(WorkerInfo *info, struct pollfd *pfd, uint32_t index) {
 
     worker->conn.worker = index;
 
-    // default is too small on macos. a block must fit, otherwise prepare_socket
-    // cannot keep its promise.
+    // default is too small on macos, less than what prepare_socket asks for
     int size = 2 * BLOCK_MAX;
     int is_ready = 1;
 
@@ -1327,12 +1343,24 @@ static int start_worker(WorkerInfo *info, struct pollfd *pfd, uint32_t index) {
     int err = -1;
 
     if (is_ready && open_connection(&worker->conn, pair[1]) == 0) {
-        err = pthread_create(&info->thread, NULL, worker_main, worker);
-        if (err != 0) {
-            errno = err;
-            log_errno("pthread_create");
-            close_connection(&worker->conn);
+        worker->wake = event_add_wake(worker->conn.loop);
+
+        if (worker->wake < 0) {
+            log_errno("event_add_wake");
+        } else {
+            mailbox_open(index, worker->wake);
+            err = pthread_create(&info->thread, NULL, worker_main, worker);
+
+            if (err != 0) {
+                errno = err;
+                log_errno("pthread_create");
+                mailbox_close(index);
+                event_remove_wake(worker->wake);
+            }
         }
+
+        if (err != 0)
+            close_connection(&worker->conn);
     }
 
     if (err != 0) {
@@ -1358,6 +1386,11 @@ static void stop_worker(WorkerInfo *info, struct pollfd *pfd) {
     // down, so it is safe to block here until the buffered ADDs are delivered.
     set_blocking(pfd->fd, 1);
 
+    // worker waits for this. end of file is not enough: when both ends shut down
+    // at the same time, macos sometimes does not wake up the blocked recv and
+    // join would wait forever.
+    send_control(pfd->fd, &info->channel, WORKER_STOP, -1);
+
     // something is left only if system has no memory, do not wait forever
     for (int n = 0; n < 100; n++) {
         if (flush_buffer(pfd->fd, &info->channel.out) < 0 ||
@@ -1367,16 +1400,15 @@ static void stop_worker(WorkerInfo *info, struct pollfd *pfd) {
         poll(NULL, 0, STARVED_RETRY_MS);
     }
 
-    // worker waits for this end of file. SHUT_RDWR fails on macos if worker
-    // already closed its own side, then join would wait forever.
+    // only if the message above could not be sent. SHUT_RDWR fails on macos if
+    // worker already closed its own side.
     shutdown(pfd->fd, SHUT_WR);
 
     pthread_join(info->thread, NULL);
     close(pfd->fd);
     free(info->channel.out.data);
 
-    // channel.in is not touched, master can be still forwarding that message
-    info->channel.out = (OutBuffer){0};
+    info->channel = (Channel){0};
     info->running = 0;
     info->count = 0;
 
@@ -1393,11 +1425,12 @@ static int serve_workers(Server *srv) {
     struct pollfd *fds = calloc((size_t)srv->worker_count + 1, sizeof(*fds));
     WorkerInfo *workers = calloc(srv->worker_count, sizeof(*workers));
     uint32_t count = 0;
-    uint32_t first = 0;
     int accept_wait = 0;
 
     if (fds == NULL || workers == NULL)
         goto done;
+
+    mailbox_set_workers(srv->worker_count);
 
     // all workers start here and their number never changes. count only grows
     // after a worker is really running, so done can clean a half finished start.
@@ -1426,25 +1459,15 @@ static int serve_workers(Server *srv) {
             running += workers[i].running ? 1 : 0;
         }
 
-        // a publish can go to any worker, so one full worker is enough to stop
-        // reading new ones.
-        int paused = 0;
         int is_starved = 0;
 
         for (uint32_t i = 0; i < count; i++) {
-            if (workers[i].channel.out.len >= CHANNEL_OUT_MAX)
-                paused = 1;
-            if (workers[i].channel.out.is_starved)
+            OutBuffer *out = &workers[i].channel.out;
+
+            fds[i].events = POLLIN;
+            if (out->is_starved)
                 is_starved = 1;
-        }
-
-        for (uint32_t i = 0; i < count; i++) {
-            fds[i].events = 0;
-
-            if (!paused)
-                fds[i].events |= POLLIN;
-            if (workers[i].channel.out.len > 0 &&
-                !workers[i].channel.out.is_starved)
+            else if (out->len > 0)
                 fds[i].events |= POLLOUT;
         }
 
@@ -1474,15 +1497,7 @@ static int serve_workers(Server *srv) {
         // fd[0]-> worker 0
         // fd[1] -> worker 1
         // fd[n] -> server_fd -- thats listening outher world connections
-        //
-        // a full channel stops reading in the middle of the round too. next
-        // time it continues from the worker after that one, otherwise the same
-        // workers would always find the space.
-        int is_full = 0;
-        uint32_t start = first;
-
-        for (uint32_t k = 0; k < count; k++) {
-            uint32_t i = (start + k) % count;
+        for (uint32_t i = 0; i < count; i++) {
             int failed = (fds[i].revents & POLLNVAL) != 0;
 
             if (((fds[i].revents & POLLOUT) ||
@@ -1492,11 +1507,7 @@ static int serve_workers(Server *srv) {
 
             int readable = fds[i].revents & (POLLIN | POLLHUP | POLLERR);
 
-            // forwarding can stop this worker too, so running is checked again
-            for (int n = 0; readable && !failed && workers[i].running &&
-                            !is_full && n < CHANNEL_READ_MAX;
-                 n++) {
-                WorkerMessage *message = &workers[i].channel.in;
+            for (int n = 0; readable && !failed && n < CHANNEL_READ_MAX; n++) {
                 int received = receive_message(fds[i].fd, &workers[i].channel);
 
                 if (received < 0)
@@ -1504,46 +1515,10 @@ static int serve_workers(Server *srv) {
                 if (received <= 0)
                     break;
 
-                if (message->type == WORKER_AVAILABLE) {
-                    // just changing the info that we have about worker, do not
-                    // access a workers data itself
+                // just changing the info that we have about worker, do not
+                // access a workers data itself
+                if (workers[i].channel.in.type == WORKER_AVAILABLE)
                     workers[i].count--;
-                    continue;
-                }
-
-                if (message->type != WORKER_PUBLISH)
-                    continue;
-
-                // only master publishes, so sequence is also the order that
-                // every worker receives.
-                Published published = topic_publish(
-                    message->data + 4,
-                    message_name_length(message->data, message->length),
-                    message->data, message->length);
-
-                message->topic = published.id;
-                message->slot = published.slot;
-                message->sequence = published.sequence;
-
-                for (uint32_t j = 0; j < count; j++) {
-                    // fds are file descriptors of workers, only the ones that
-                    // have a subscriber for this topic get the data.
-                    if (!(published.workers >> j & 1) || !workers[j].running)
-                        continue;
-
-                    if (send_message(fds[j].fd, &workers[j].channel.out,
-                                     message,
-                                     worker_message_size(message)) < 0) {
-                        log_line("worker %u failed", j);
-                        stop_worker(&workers[j], &fds[j]);
-                    }
-
-                    if (workers[j].channel.out.len >= CHANNEL_OUT_MAX)
-                        is_full = 1;
-                }
-
-                if (is_full)
-                    first = (i + 1) % count;
             }
 
             // one bad worker must not stop the others
@@ -1674,7 +1649,7 @@ int server_las(Server *srv, uint16_t port) {
     // over large connection limits with worker and without worker
     // i will define benchmark conditions later.
     int accept_wait = 0;
-    WorkerMessage published;
+    PublishLines published;
 
     while (1) {
         if (srv->conn->has_starved)
@@ -1735,7 +1710,7 @@ int server_las(Server *srv, uint16_t port) {
                 Published result = topic_publish(
                     published.data + 4,
                     message_name_length(published.data, published.length),
-                    published.data, published.length);
+                    published.data, published.length, published.count);
 
                 broadcast(srv->conn, result.id, result.slot, result.sequence,
                           published.data, published.length);

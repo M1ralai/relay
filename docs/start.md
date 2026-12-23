@@ -11,10 +11,30 @@ BASIC TCP CONNECTION IS ENOUGH FOR START
 Commands will seems like:
 
 PUB $(topic) after acknowledgement of publishing
-SEND $(data)
+SEND $(topic) $(data)
 
 
 SUB $(topic) after acknowledgement of subscribing
 data will come after that
 
+Both can be used for more than one topic in the same connection.
+
+SUB also accepts wildcards. `+` is exactly one level, `#` is the rest and must be the last level:
+
+SUB home/+/temperature
+SUB home/#
+
+With `--history N` server keeps the last N messages of every topic and a new subscriber gets them right after the acknowledgement. It is only in memory and disabled by default.
+
+Every line from server starts with one of these:
+
++OK $(text)
+-ERR $(text)
+MSG $(topic) $(data)
+
 PUB and SUB simultaneously wont be supported for the first versions.
+
+**Development**
+
+make            debug build with sanitizers, bin/relay
+make release    bin/relay-release

@@ -8,12 +8,21 @@ CCFLAGS := -Iinclude -MMD -MP -Werror -Wextra -Wall \
 
 LDFLAGS := $(SANFLAGS) -pthread
 
+# no sanitizers
+RELEASEFLAGS := -Iinclude -MMD -MP -Werror -Wextra -Wall \
+                -Wpedantic -Wconversion -std=c99 -O2 -pthread
+
+# extra defines for both builds. objects do not track this, so clean first:
+# make clean && make release DEFS="-DPOLL_SIZE=4096"
+DEFS ?=
+
 SRCDIR := src
 BINDIR := bin
 LIBDIR := lib
 
 SRC := $(wildcard $(SRCDIR)/*.c)
 OBJ := $(patsubst $(SRCDIR)/%.c,$(LIBDIR)/%.o,$(SRC))
+RELEASEOBJ := $(patsubst $(SRCDIR)/%.c,$(LIBDIR)/release/%.o,$(SRC))
 
 $(BINDIR)/relay: $(OBJ)
 	mkdir -p $(BINDIR)
@@ -21,10 +30,21 @@ $(BINDIR)/relay: $(OBJ)
 
 $(LIBDIR)/%.o: $(SRCDIR)/%.c
 	mkdir -p $(LIBDIR)
-	$(CC) $(CCFLAGS) -c $< -o $@
+	$(CC) $(CCFLAGS) $(DEFS) -c $< -o $@
+
+.PHONY: release
+release: $(BINDIR)/relay-release
+
+$(BINDIR)/relay-release: $(RELEASEOBJ)
+	mkdir -p $(BINDIR)
+	$(CC) -pthread $^ -o $@
+
+$(LIBDIR)/release/%.o: $(SRCDIR)/%.c
+	mkdir -p $(LIBDIR)/release
+	$(CC) $(RELEASEFLAGS) $(DEFS) -c $< -o $@
 
 .PHONY: clean
 clean:
 	rm -rf $(LIBDIR)/* $(BINDIR)/*
 
--include $(OBJ:.o=.d)
+-include $(OBJ:.o=.d) $(RELEASEOBJ:.o=.d)

@@ -1254,14 +1254,21 @@ def test_slow_subscriber_is_dropped(server):
     publisher.sock.settimeout(60)
     line = "slow " + "x" * 1000
     count = 14000
+    received = [0]
 
     def publish():
-        for _ in range(count):
+        for i in range(count):
             publisher.send("SEND " + line)
+            # the good one is never behind more than a quarter of the limit
+            deadline = time.time() + TIMEOUT
+            while i - received[0] > 2000 and time.time() < deadline:
+                time.sleep(0.001)
 
     def read():
         good.sock.settimeout(60)
-        good.expect(*["MSG " + line] * count)
+        for i in range(count):
+            good.expect("MSG " + line)
+            received[0] = i + 1
 
     run_threads([publish, read])
     wait_for_fds(server, before)  # publisher came, slow one is gone

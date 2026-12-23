@@ -42,8 +42,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        # the oldest one is what go.mod promises
-        go: ["1.23.x", stable]
+        # the two versions that go supports, go.mod has the older one
+        go: [oldstable, stable]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
